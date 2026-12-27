@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       run_throughput:
@@ -53,8 +54,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Validate mise configuration and tool versions
+        run: |
+          mise fmt --check
+          mise tasks validate
+          mise lock --check
       - name: Check Rust formatting
-        run: cargo fmt --all --check
+        run: mise run fmt:check
       - name: Check shell syntax
         run: |
           for script in scripts/*.sh scripts/ci/*.sh; do
@@ -87,19 +94,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: ci-${{ runner.os }}-${{ runner.arch }}-
+          cache-scope: ci
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: mise run lint
+      - name: Build and check the CLI
+        run: |
+          mise run build
+          target/debug/ap --version
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features
+        run: mise run test
 
   msrv:
     name: Minimum supported Rust 1.88 (${{ matrix.os }})
@@ -116,19 +121,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.88
-        run: rustup toolchain install 1.88.0 --profile minimal
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: msrv-${{ runner.os }}-${{ runner.arch }}-1.88.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: msrv-${{ runner.os }}-${{ runner.arch }}-1.88.0-
+          cache-scope: msrv
+          install-task-tools: "true"
       - name: Check all targets and features
-        run: cargo +1.88.0 check --locked --all-targets --all-features
+        run: mise run msrv
 
   isolated-sshd:
     name: Isolated sshd integration
@@ -173,15 +171,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: isolated-sshd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: isolated-sshd-${{ runner.os }}-${{ runner.arch }}-
+          cache-scope: isolated-sshd
       - name: Install isolated sshd prerequisites
         run: |
           sudo apt-get -o Acquire::Retries=3 update

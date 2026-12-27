@@ -42,6 +42,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
       - id: release
         name: Validate version and release policy
         env:
@@ -125,15 +126,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+          cache-scope: release-${{ matrix.target }}
       - name: Install cross
         run: cargo install cross --locked --version 0.2.5
       - name: Build release binary
@@ -172,19 +167,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-scope: release-${{ matrix.target }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.target }}"
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - name: Build release binary
-        run: cargo build --locked --release --target "${{ matrix.target }}"
+        run: mise run release --target "${{ matrix.target }}"
       - name: Apply ad-hoc code signature
         run: |
           binary="target/${{ matrix.target }}/release/ap"
@@ -244,6 +233,7 @@ jobs:
           bash scripts/sha256sums.sh "${{ needs.prepare.outputs.version }}" dist
           bash scripts/verify-release-bundle.sh "${{ needs.prepare.outputs.version }}" dist
       - name: Upload release bundle
+        id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ needs.prepare.outputs.bundle_name }}
@@ -251,10 +241,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+      - name: Summarize verified artifacts
+        env:
+          BUNDLE_URL: ${{ steps.upload.outputs.artifact-url }}
+          BUNDLE_NAME: ${{ needs.prepare.outputs.bundle_name }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          {
+            printf '## [%s](%s)\n\n' "$BUNDLE_NAME" "$BUNDLE_URL"
+            printf 'Built from %s and verified for all four targets.\n\n' "$SOURCE_COMMIT"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              printf 'This dry run skips publication.\n\n'
+            fi
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Publish GitHub release
-    if: needs.prepare.outputs.publish == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
       - bundle

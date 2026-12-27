@@ -1,0 +1,31 @@
+name: Set up Rust with mise
+description: Install the locked toolchain and optionally cache Cargo downloads
+inputs:
+  cache-scope:
+    description: Separate Cargo downloads by job or build target. Leave empty to skip caching.
+    default: ""
+  install-task-tools:
+    description: Also install the Rust version used by the msrv task.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install mise and locked tools
+      uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      with:
+        version: "2026.12.3"
+        install_args: ${{ inputs.install-task-tools == 'true' && '--locked --include-task-tools' || '--locked' }}
+        # Rust toolchains live in rustup's home, outside the mise tool cache.
+        cache: false
+
+    - name: Cache Cargo downloads
+      if: inputs.cache-scope != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.lock', 'rust-toolchain.toml') }}
+        restore-keys: ${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-

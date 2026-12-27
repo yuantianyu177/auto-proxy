@@ -1,5 +1,7 @@
 # ap
 
+[![CI](https://github.com/yuantianyu177/auto-proxy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yuantianyu177/auto-proxy/actions/workflows/ci.yml)
+
 `ap` shares your local macOS or Linux machine's network with an SSH-reachable remote host. If the local machine already has unrestricted Internet access, no separate proxy software is needed. You can also share an existing HTTP or SOCKS5 proxy.
 
 ```text
@@ -114,4 +116,8 @@ After changing the toolchain or task tool versions, run `mise lock` and include 
 | `supervisor/` | Connection lifetime, reconnection and private IPC |
 | `tests/` | Protocol, CLI and opt-in SSH integration tests |
 
-CI also checks Rust 1.88, Linux/macOS, scripts, and isolated sshd integration. SSH integration tests require explicit fixture variables; see their test files and [the CI workflow](.github/workflows/ci.yml). Release procedures are in [RELEASING.md](RELEASING.md).
+## GitHub Actions
+
+[CI](.github/workflows/ci.yml) runs on pull requests, merge queues and pushes to `main`. It uses the same mise tasks on Linux and macOS, checks the minimum Rust version, validates scripts and exercises real SSH connections in an isolated Linux network namespace. Manual CI runs can also measure throughput.
+
+Run [Release](.github/workflows/release.yml) manually on a branch to test packaging. The run summary links to a verified bundle for Linux and macOS on x86_64 and ARM64. Only a matching version tag can publish a GitHub Release. See [RELEASING.md](RELEASING.md) for the release procedure.

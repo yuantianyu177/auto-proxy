@@ -23,6 +23,16 @@ mise run msrv
 
 The release workflow reuses CI's Linux/macOS, MSRV, workflow/script, and isolated sshd checks. Throughput measurement is optional through CI's `run_throughput` input; `enforce_throughput` requires at least 85% of raw OpenSSH throughput.
 
+## Preview a release
+
+From a branch already pushed to GitHub, start a dry run with the GitHub CLI. Leave the version blank to use the package version from `Cargo.toml`.
+
+```bash
+gh workflow run release.yml --ref "$(git branch --show-current)" -f version=
+```
+
+Open the run summary to download the verified bundle and review its checksums. The bundle is retained for 30 days. The publication job is skipped for manual runs.
+
 Before a stable release, test the packaged binaries on real target systems. Cover foreground/background operation, direct and upstream proxy forwarding, interactive password authentication, host-key changes, denied forwarding, port conflicts, reconnection, and cleanup. Confirm credentials stay out of logs, status and process arguments. Acceptance records must not contain secrets or private connection details.
 
 To package an existing target binary:
@@ -46,6 +56,6 @@ bash scripts/verify-release-bundle.sh 0.1.0 dist
 3. Push a `v<semver>` tag matching the Cargo version and pointing to a commit reachable from the default branch. Protect `v*` tags with a repository ruleset.
 4. Approve the protected `release` environment when required. The workflow verifies the bundle, tag commit, and uploaded asset hashes before publishing its draft. The Release must contain exactly four archives and `SHA256SUMS`, besides GitHub's automatic source archives.
 
-Manual workflow runs produce dry-run bundles and never publish. Only the tagged workflow publishes releases. No Apple signing secrets are required.
+No Apple signing secrets are required.
 
 Before replacing an installed binary, run `ap -c` with the old version. Install the new version and start the required connections again; running supervisors do not switch binaries or configuration automatically.
