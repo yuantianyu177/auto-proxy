@@ -243,8 +243,29 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     std::thread::scope(|scope| {
         let first = scope.spawn(|| cli.success(["dev"]));
         let second = scope.spawn(|| cli.success(["dev"]));
-        first.join().unwrap();
-        second.join().unwrap();
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        for output in [&first, &second] {
+            assert!(matches!(
+                output.lines().next(),
+                Some("# Connected: dev" | "# Connection dev is connected.")
+            ));
+            assert_eq!(
+                output
+                    .lines()
+                    .filter(|line| line.starts_with("export "))
+                    .count(),
+                3
+            );
+        }
+        // Avoid printing either set of credentials on failure.
+        let exports = |text: &str| {
+            text.lines()
+                .filter(|line| line.starts_with("export "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(exports(&first) == exports(&second));
     });
     let first = supervisor::environment_one("dev", paths)
         .await

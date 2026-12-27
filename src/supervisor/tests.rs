@@ -119,7 +119,7 @@ async fn cancelled_startup_reports_cancellation_and_releases_the_socket() {
 }
 
 #[tokio::test]
-async fn ssh_forwards_require_one_gateway_per_mapping_in_configuration_order() {
+async fn ssh_forwards_match_by_remote_port_independent_of_order() {
     let mut connection = snapshot();
     connection.proxies.push(ProxyMapping {
         protocol: ProxyProtocol::Http,
@@ -130,31 +130,40 @@ async fn ssh_forwards_require_one_gateway_per_mapping_in_configuration_order() {
     let gateways = GatewayGroup::start(&connection.proxies, &credential, &CancellationToken::new())
         .await
         .unwrap();
-    let options = |count| {
+    let options = |forwards: &[crate::model::RemoteForward]| {
         SshOptions::for_connection(
             &connection,
             Some(SshPassword::new("unused".into()).unwrap()),
             "/tmp/ap-known-hosts".into(),
             "/tmp/ap-control.sock".into(),
-            &gateways.forwards()[..count],
+            forwards,
         )
     };
-    assert_eq!(options(1).unwrap_err().code(), "AP_GATEWAY_START_FAILED");
-    let full = options(2).unwrap();
+    let forwards = gateways.forwards();
+    let repeated = [forwards[0].clone(), forwards[0].clone()];
+    let mut mismatched = forwards.to_vec();
+    mismatched[1].remote_port += 1;
+    for invalid in [&forwards[..1], &repeated, &mismatched] {
+        assert_eq!(
+            options(invalid).unwrap_err().code(),
+            "AP_GATEWAY_START_FAILED"
+        );
+    }
+    let reversed = [forwards[1].clone(), forwards[0].clone()];
+    let full = options(&reversed).unwrap();
     assert_eq!(full.startup_timeout, Duration::from_secs(25));
-    let forwards = full.forwards;
-    assert_eq!(forwards.len(), 2);
+    assert_eq!(full.forwards, reversed);
     assert_eq!(forwards[0].remote_port, 17890);
-    assert_eq!(
-        forwards[0].local_gateway,
-        gateways.forwards()[0].local_gateway
-    );
     assert_eq!(forwards[1].remote_port, 1080);
-    assert_eq!(
-        forwards[1].local_gateway,
-        gateways.forwards()[1].local_gateway
-    );
+    assert_ne!(forwards[0].local_gateway, forwards[1].local_gateway);
     gateways.shutdown().await;
+    for forward in reversed {
+        assert!(
+            tokio::net::TcpStream::connect(forward.local_gateway)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -518,15 +527,46 @@ async fn concurrent_start_waits_for_the_same_instance_to_be_ready() {
         .await;
     assert!(shared.environment_snapshot().await.environment.is_empty());
     let result = client::wait_for_environment("dev", &paths, Duration::from_millis(30)).await;
-    assert!(matches!(result,Err(error) if error.code()=="AP_SUPERVISOR_START_TIMEOUT"));
+    assert!(matches!(result, Err(error) if error.code() == "AP_SUPERVISOR_START_TIMEOUT"));
     shared
         .set_failed(&ApError::coded("AP_SSH_AUTH_FAILED", "denied"))
         .await;
     assert!(
-        matches!(environment_one("dev",&paths).await,Err(error) if error.code()=="AP_CONNECTION_FAILED")
+        matches!(environment_one("dev", &paths).await, Err(error) if error.code() == "AP_CONNECTION_FAILED")
     );
     shared.cancel.cancel();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn waiting_for_readiness_rejects_a_replacement_with_the_same_name() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let listener = binding.take_listener();
+    let original = shared("original");
+    *original.state.write().await = RuntimeState::Connecting;
+    let replacement = shared("replacement");
+    let server = async {
+        for instance in [original, replacement] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+            assert!(matches!(request, SupervisorRequest::Environment { .. }));
+            let result = instance.environment_snapshot().await;
+            let reply = SupervisorReply::Environment {
+                description: result.description,
+                environment: result.environment,
+            };
+            write_json_frame(&mut stream, &reply).await.unwrap();
+        }
+    };
+    let (response, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(environment_one("dev", &paths), server)
+    })
+    .await
+    .expect("client did not detect replacement");
+    assert!(matches!(response, Err(error) if error.code() == "AP_CONNECTION_IDENTITY_MISMATCH"));
 }
 
 #[test]

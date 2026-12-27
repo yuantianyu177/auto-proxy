@@ -11,6 +11,11 @@ This project follows Semantic Versioning.
 
 ### Changed
 
+- Wait for a specific instance to finish connecting or reconnecting before printing proxy credentials. Keep listing and closing available during startup.
+- Stop the SSH tunnel when a gateway or control listener fails. Retry transient connection errors for key-based connections and report permanent failures through `ap -l`.
+- Share startup deadlines and gateway management between diagnostics and the supervisor. Match reverse forwards by remote port.
+- Split configuration, connection models, OpenSSH control commands and CLI operations into focused modules while keeping existing public import paths.
+- Let manual CI and packaging runs for different commits on the same branch proceed independently.
 - Merge SSH and proxy fields into a single `[connection-name]` configuration table while retaining support for the nested v2 layout and multiple proxy mappings.
 - Verify unknown SSH host keys interactively during starts and restarts before detaching; keep changed keys rejected and suppress expected probe authentication failures.
 - Prefix connection status and proxy instructions with shell comments and tell users to copy and execute the exports in the remote shell.

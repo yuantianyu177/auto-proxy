@@ -1,6 +1,13 @@
 #[path = "common/cli.rs"]
 mod cli_fixture;
 use cli_fixture::CliSandbox;
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, process::Stdio, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    time::timeout,
+};
 
 #[test]
 fn help_describes_only_the_flat_cli_in_english() {
@@ -146,4 +153,105 @@ fn list_and_close_all_are_quiet_when_nothing_is_running() {
     let cli = CliSandbox::new();
     assert_eq!(cli.success(["-l"]), "No active connections.\n");
     assert_eq!(cli.success(["-c"]), "No active connections.\n");
+}
+
+// Keep OpenSSH waiting for the server banner. Accepting the TCP connection
+// confirms that the supervisor owns its socket and has started the master.
+async fn pending_handshake(cli: &CliSandbox) -> (Child, TcpStream) {
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let identity = cli.paths.config_dir.join("fixture-key");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&identity)
+        .unwrap();
+    let envelope = serde_json::json!({
+        "snapshot": {
+            "name": "dev",
+            "ssh": {
+                "host": "127.0.0.1",
+                "port": server.local_addr().unwrap().port(),
+                "user": "fixture",
+                "connect_timeout_seconds": 15,
+                "auth": {"method": "key", "identity_file": identity}
+            },
+            "proxies": [{"protocol": "mixed", "remote_port": 17166}]
+        }
+    });
+    let mut supervisor = Command::from(cli.command(["dev", "--internal-supervisor"]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = supervisor.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{envelope}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let (connection, _) = timeout(Duration::from_secs(8), server.accept())
+        .await
+        .expect("OpenSSH did not reach the test listener")
+        .unwrap();
+    (supervisor, connection)
+}
+
+async fn assert_start_failed(cli: &CliSandbox, supervisor: Child, code: &str) {
+    let output = timeout(Duration::from_secs(8), supervisor.wait_with_output())
+        .await
+        .expect("supervisor did not exit")
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["error"]["code"], code);
+    assert_eq!(cli.success(["-l"]), "No active connections.\n");
+    for dir in [&cli.paths.runtime_dir, &cli.paths.control_dir] {
+        assert!(dir.read_dir().unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "sock")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn repeated_start_during_a_failed_handshake_never_prints_exports() {
+    let cli = CliSandbox::new();
+    let (supervisor, connection) = pending_handshake(&cli).await;
+    let mut second = Command::from(cli.command(["dev"]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), second.wait())
+            .await
+            .is_err()
+    );
+    let listing = cli.success(["-l"]);
+    assert!(listing.contains("connecting"));
+    assert!(!listing.contains("export "));
+    drop(connection);
+    let output = timeout(Duration::from_secs(8), second.wait_with_output())
+        .await
+        .expect("second invocation kept waiting after a failed handshake")
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+    assert_start_failed(&cli, supervisor, "AP_SSH_EXITED").await;
+}
+
+#[tokio::test]
+async fn close_cancels_an_incomplete_handshake_and_releases_the_socket() {
+    let cli = CliSandbox::new();
+    let (supervisor, _connection) = pending_handshake(&cli).await;
+    assert_eq!(cli.success(["dev", "-c"]), "Closed: dev\n");
+    assert_start_failed(&cli, supervisor, "AP_CONNECTION_CANCELLED").await;
 }

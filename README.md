@@ -82,7 +82,9 @@ Remote applications must use these proxy settings. `ap` does not change the remo
 
 A repeated start waits for the same connection to reach `connected` before printing exports. This includes automatic reconnection. The wait is bounded at 320 seconds even if the original configuration is gone. If the instance fails, stops or is replaced while waiting, the command fails without printing credentials. Use `ap -l` for immediate status or `ap <name> -c` to cancel a pending start.
 
-Active connections keep their configuration snapshot and credentials. Edits take effect on the next explicit start or restart. Key connections reconnect automatically after network loss with the same snapshot and credentials. Password connections end on disconnection; start them again to enter the password again.
+Active connections keep their configuration snapshot and credentials. Edits take effect on the next explicit start or restart. After network loss, key connections retry with the same snapshot and credentials at increasing intervals of up to 60 seconds. Password connections end on disconnection. Start them again to enter the password.
+
+If a local gateway stops unexpectedly or reconnection fails with a permanent error such as a rejected key, `ap -l` shows `failed` and an error code. Correct the cause and run `ap <name> -r` to retry, or use `ap <name> -c` to close the instance. If the supervisor loses its control socket listener, it shuts down the tunnel.
 
 Diagnostics check configured upstream proxies, host keys, SSH authentication, forwarding policy, and remote port availability. They do not probe Internet reachability. Host keys live in `${XDG_STATE_HOME:-$HOME/.local/state}/ap/known_hosts`; runtime sockets use `XDG_RUNTIME_DIR` or a private temporary directory.
 
@@ -118,10 +120,11 @@ After changing the toolchain or task tool versions, run `mise lock` and include 
 | --- | --- |
 | `src/main.rs`, `src/cli.rs`, `src/presentation.rs` | Process setup, arguments and terminal output |
 | [src/application/](src/application/) | Connect, restart, diagnostics, status and shutdown commands |
-| `src/model.rs`, `src/config.rs` | Configuration validation, connection snapshots and XDG paths |
-| `src/doctor.rs`, `src/error.rs` | Connection diagnostics and error codes |
-| [src/gateway/](src/gateway/) | Authentication, HTTP forwarding and SOCKS5 |
-| [src/ssh/](src/ssh/) | OpenSSH arguments, host keys, reverse forwards and process lifetime |
+| [src/model/](src/model/) | Configuration formats, validated connection snapshots and proxy mappings |
+| [src/config/](src/config/) | XDG paths, configuration loading and filesystem permission checks |
+| `src/doctor.rs`, `src/error.rs`, `src/timeouts.rs` | Diagnostics, error codes and shared connection deadlines |
+| [src/gateway/](src/gateway/) | Listener groups, authentication, HTTP forwarding and SOCKS5 |
+| [src/ssh/](src/ssh/) | OpenSSH arguments, host keys, master process, multiplexed commands, error classification and watchdog |
 | [src/askpass/](src/askpass/), `src/secrets.rs`, `src/process_security.rs` | Password handoff, platform-specific peer checks and credential handling |
 | [src/supervisor/](src/supervisor/) | Lifecycle state, bounded retry delays, task supervision and private IPC |
 | [tests/](tests/) | Protocol, CLI and opt-in SSH integration tests with shared fixtures in `tests/common/` |
@@ -131,4 +134,4 @@ After changing the toolchain or task tool versions, run `mise lock` and include 
 
 [CI](.github/workflows/ci.yml) runs on pull requests, merge queues and pushes to `main`. It uses the same mise tasks on Linux and macOS, checks the minimum Rust version, validates scripts and exercises real SSH connections in an isolated Linux network namespace. Manual CI runs can also measure throughput.
 
-Run [Release](.github/workflows/release.yml) manually on a branch to test packaging. The run summary links to a verified bundle for Linux and macOS on x86_64 and ARM64. Only a matching version tag can publish a GitHub Release. See [RELEASING.md](RELEASING.md) for the release procedure.
+Run [Release](.github/workflows/release.yml) manually on a branch to test packaging. Manual checks of different commits on the same branch can run independently. The run summary links to a verified bundle for Linux and macOS on x86_64 and ARM64. Only a matching version tag can publish a GitHub Release. See [RELEASING.md](RELEASING.md) for the release procedure.

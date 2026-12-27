@@ -1,6 +1,8 @@
 //! Classify OpenSSH stderr at the process boundary. Never expose raw output.
 use crate::error::ApError;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio::{io::AsyncReadExt, process::ChildStderr, task::JoinHandle};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SshError {
@@ -73,4 +75,53 @@ pub(super) fn ssh_exit_error(code: Option<i32>, raw_stderr: &str) -> ApError {
         SshError::Exited(code.unwrap_or(-1))
     };
     error.into()
+}
+
+pub(super) const STDERR_LIMIT: usize = 64 * 1024;
+
+pub(super) fn capture_stderr(mut pipe: ChildStderr) -> (Arc<Mutex<BoundedStderr>>, JoinHandle<()>) {
+    let stderr = Arc::new(Mutex::new(BoundedStderr::default()));
+    let stderr_for_task = Arc::clone(&stderr);
+    let task = tokio::spawn(async move {
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match pipe.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => stderr_for_task
+                    .lock()
+                    .expect("stderr buffer poisoned")
+                    .push(&buffer[..read]),
+            }
+        }
+    });
+    (stderr, task)
+}
+
+#[derive(Default)]
+pub(super) struct BoundedStderr {
+    bytes: Vec<u8>,
+}
+
+impl BoundedStderr {
+    pub(super) fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= STDERR_LIMIT {
+            self.bytes.clear();
+            self.bytes
+                .extend_from_slice(&bytes[bytes.len() - STDERR_LIMIT..]);
+            return;
+        }
+        let excess = self
+            .bytes
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(STDERR_LIMIT);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub(super) fn raw_text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
 }

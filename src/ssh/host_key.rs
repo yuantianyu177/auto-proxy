@@ -2,7 +2,7 @@
 use std::{io::IsTerminal, path::Path, process::Stdio};
 use tokio::{process::Command, time::timeout};
 
-use super::{
+use super::options::{
     connection_target, option_with_path, remove_loader_environment, system_ssh_executable,
 };
 use crate::{

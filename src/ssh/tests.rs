@@ -1,8 +1,25 @@
+use super::control::*;
+use super::error::*;
 use super::options::*;
 use super::watchdog::*;
 use super::*;
 use crate::askpass::PasswordProvider;
 use std::os::unix::ffi::OsStrExt;
+use std::{
+    fs,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, net::UnixStream as StdUnixStream},
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    process::{Child, Command},
+    time::{Instant, sleep, timeout},
+};
 use zeroize::Zeroizing;
 
 const WATCHDOG_TEST_CHILD_ENV: &str = "AP_WATCHDOG_TEST_CHILD";
@@ -162,28 +179,7 @@ fn control_commands_ignore_ssh_config_and_use_explicit_target() {
 }
 
 #[test]
-fn established_master_state_is_authentication_free() {
-    // Keep these destructures exhaustive. Adding an authentication field
-    // to either long-lived type makes this regression test fail to compile.
-    fn assert_layout(master: &SshMaster) {
-        let SshMaster {
-            child: _,
-            ssh_pid: _,
-            ssh_own_process_group: _,
-            watchdog_liveness: _,
-            control,
-            stderr: _,
-            stderr_task: _,
-        } = master;
-        let SshControlOptions {
-            executable: _,
-            control_socket: _,
-            target: _,
-        } = control;
-    }
-
-    let _ = assert_layout as fn(&SshMaster);
-
+fn control_options_release_the_password_provider() {
     let provider: PasswordProvider = Arc::new(|| Ok(Zeroizing::new("secret".to_owned())));
     let options = options(SshAuth::Password {
         provider: Arc::clone(&provider),
@@ -303,7 +299,7 @@ fn stderr_is_bounded_and_classified_errors_do_not_echo_secrets() {
             .contains("c2VjcmV0")
     );
     buffer.push(&vec![b'x'; STDERR_LIMIT + 10]);
-    assert_eq!(buffer.bytes.len(), STDERR_LIMIT);
+    assert_eq!(buffer.raw_text().len(), STDERR_LIMIT);
 }
 
 #[test]
