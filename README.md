@@ -20,7 +20,7 @@ cargo install --locked --path .
 ap -v
 ```
 
-Prebuilt Linux and macOS archives are available from GitHub Releases. Verify downloads against `SHA256SUMS`. macOS binaries have ad-hoc signatures and are not Developer ID signed or notarized; Gatekeeper may require manual approval.
+Prebuilt Linux and macOS archives are available from GitHub Releases. Verify downloads against `SHA256SUMS`. macOS binaries have ad-hoc signatures and are not Developer ID signed or notarized. Gatekeeper may require manual approval. For Intel macOS builds, [build.rs](build.rs) requests an ad-hoc signature from the linker so local builds and tests also support process identity checks.
 
 ## Configure
 
