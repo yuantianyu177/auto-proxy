@@ -1,4 +1,7 @@
 //! System OpenSSH process and multiplex-control lifecycle.
+mod error;
+pub use error::SshError;
+use error::ssh_exit_error;
 mod host_key;
 mod options;
 pub use host_key::ensure_host_key;
@@ -307,7 +310,7 @@ impl SshMaster {
                     broker.abort();
                 }
                 stderr_task.abort();
-                return Err(ssh_start_timeout_error());
+                return Err(SshError::StartTimeout.into());
             }
             sleep(Duration::from_millis(100)).await;
         }
@@ -401,7 +404,7 @@ async fn request_remote_forwards(
 ) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(ssh_start_timeout_error());
+        return Err(SshError::StartTimeout.into());
     }
 
     let mut command = control_forward_command(options, forwards);
@@ -418,7 +421,7 @@ async fn request_remote_forwards(
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_task.abort();
-            return Err(ssh_start_timeout_error());
+            return Err(SshError::StartTimeout.into());
         }
     };
     let _ = stderr_task.await;
@@ -428,13 +431,6 @@ async fn request_remote_forwards(
 
     let stderr = stderr.lock().expect("stderr buffer poisoned");
     Err(ssh_exit_error(status.code(), &stderr.raw_text()))
-}
-
-fn ssh_start_timeout_error() -> ApError {
-    ApError::coded(
-        "AP_SSH_START_TIMEOUT",
-        "timed out establishing the SSH connection and remote forwardings",
-    )
 }
 
 fn control_command(options: &SshControlOptions, operation: &str) -> Command {
@@ -586,52 +582,4 @@ impl BoundedStderr {
     fn raw_text(&self) -> String {
         String::from_utf8_lossy(&self.bytes).into_owned()
     }
-}
-
-fn ssh_exit_error(code: Option<i32>, raw_stderr: &str) -> ApError {
-    let lowercase = raw_stderr.to_ascii_lowercase();
-    let error_code = if lowercase.contains("permission denied")
-        || lowercase.contains("too many authentication failures")
-    {
-        "AP_SSH_AUTH_FAILED"
-    } else if lowercase.contains("controlpath too long")
-        || lowercase.contains("unix_listener") && lowercase.contains("too long")
-    {
-        "AP_SSH_CONTROL_PATH_TOO_LONG"
-    } else if lowercase.contains("remote port forwarding failed")
-        || lowercase.contains("forwarding request failed")
-        || lowercase.contains("master refused forwarding request")
-        || lowercase.contains("cannot listen to port")
-    {
-        "AP_SSH_FORWARD_FAILED"
-    } else if lowercase.contains("host key verification failed")
-        || lowercase.contains("remote host identification has changed")
-    {
-        "AP_SSH_HOST_KEY"
-    } else if lowercase.contains("administratively prohibited") {
-        "AP_SSH_FORWARDING_DISABLED"
-    } else {
-        "AP_SSH_EXITED"
-    };
-    // Status intentionally uses a bounded classification
-    // instead of echoing arbitrary OpenSSH diagnostics, which can contain the
-    // resolved host, user name, key paths, ProxyCommand output, or credentials.
-    let details = match error_code {
-        "AP_SSH_AUTH_FAILED" => "SSH authentication failed".to_owned(),
-        "AP_SSH_CONTROL_PATH_TOO_LONG" => {
-            "OpenSSH ControlPath exceeded the platform Unix-socket limit".to_owned()
-        }
-        "AP_SSH_FORWARD_FAILED" => {
-            "OpenSSH could not establish every requested remote forwarding port".to_owned()
-        }
-        "AP_SSH_FORWARDING_DISABLED" => {
-            "the SSH server administratively prohibited remote forwarding".to_owned()
-        }
-        "AP_SSH_HOST_KEY" => {
-            "SSH host-key verification failed; reconnect from an interactive terminal and verify ap's known_hosts file"
-                .to_owned()
-        }
-        _ => format!("OpenSSH exited with status {}", code.unwrap_or(-1)),
-    };
-    ApError::coded(error_code, details)
 }

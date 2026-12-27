@@ -1,20 +1,21 @@
 //! One connection's startup, SSH retry loop and shutdown.
 
 use super::{
-    CONNECTION_CANCELLED_CODE, ConnectionPhase, RuntimeState, SharedSupervisor, StartResult,
+    ConnectionPhase, RuntimeState, SharedSupervisor, StartResult,
     ipc::{SupervisorBinding, WireError, bind_supervisor, serve_ipc},
-    supports_automatic_reconnect, validate_runtime_password,
+    retry::{RetryPolicy, supports_automatic_reconnect},
+    validate_runtime_password,
 };
 use crate::{
     config::{AppPaths, validate_resolved_auth},
-    error::{ApError, Result},
+    error::{ApError, Result, SupervisorError},
     gateway::GatewayGroup,
     model::{RemoteForward, ResolvedConnection},
     presentation::environment_blocks,
     secrets::{ProxyCredential, SshPassword},
     ssh::{SshMaster, SshOptions},
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 use tokio::{
     sync::{RwLock, oneshot},
     task::JoinSet,
@@ -23,7 +24,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const RETRY_DELAYS: &[u64] = &[1, 2, 4, 8, 15, 30, 60];
 type ReadySender = oneshot::Sender<std::result::Result<StartResult, WireError>>;
 
 struct SupervisorRuntime {
@@ -55,10 +55,7 @@ impl Services {
         if self.cancel.is_cancelled() {
             Ok(())
         } else {
-            Err(ApError::coded(
-                "AP_SUPERVISOR_IPC_FAILED",
-                "Supervisor control listener stopped unexpectedly",
-            ))
+            Err(SupervisorError::IpcFailed.into())
         }
     }
 
@@ -86,7 +83,7 @@ pub(super) async fn supervise(
             Ok(runtime) => runtime,
             Err(error) => {
                 let _ = ready.send(Err(WireError::from_error(&error)));
-                return if error.code() == CONNECTION_CANCELLED_CODE {
+                return if matches!(error, ApError::Supervisor(SupervisorError::Cancelled)) {
                     Ok(())
                 } else {
                     Err(error)
@@ -224,10 +221,10 @@ impl SupervisorRuntime {
                         self.shared.set_closing().await;
                     }
                     let _ = master.shutdown().await;
-                    if stopped.is_err() && !services.ipc.is_empty() {
-                        return services.wait_for_close().await;
-                    }
-                    return stopped;
+                    return match stopped {
+                        Err(ApError::Supervisor(SupervisorError::GatewayFailed(_))) => services.wait_for_close().await,
+                        other => other,
+                    };
                 }
                 status = master.wait() => match status {
                     Ok(status) => master.exit_error(status),
@@ -251,25 +248,23 @@ impl SupervisorRuntime {
         services: &mut Services,
         mut error: ApError,
     ) -> Result<Option<SshMaster>> {
-        let mut retry_index = 0;
+        let mut retry = RetryPolicy::default();
         loop {
-            if is_permanent_ssh_error(&error) {
+            let Some(delay) = retry.next_delay(&error) else {
                 self.shared.set_failed(&error).await;
-                if services.ipc.is_empty() {
+                if matches!(error, ApError::Supervisor(SupervisorError::IpcFailed)) {
                     return Err(error);
                 }
                 return services.wait_for_close().await.map(|_| None);
-            }
+            };
             self.shared.set_reconnecting(&error).await;
-            let delay = RETRY_DELAYS[retry_index];
-            retry_index = (retry_index + 1).min(RETRY_DELAYS.len() - 1);
             tokio::select! {
                 biased;
                 stopped = services.stopped() => match stopped {
                     Ok(()) => return Ok(None),
                     Err(failure) => {error=failure; continue;}
                 },
-                _ = sleep(Duration::from_secs(delay)) => {}
+                _ = sleep(delay) => {}
             }
             match self.connect(services, None).await {
                 Ok(master) => return Ok(master),
@@ -279,18 +274,11 @@ impl SupervisorRuntime {
     }
 }
 
-fn is_permanent_ssh_error(error: &ApError) -> bool {
-    !matches!(
-        error.code(),
-        "AP_SSH_EXITED" | "AP_SSH_START_TIMEOUT" | "AP_IO_ERROR"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{ProxyMapping, ProxyProtocol};
-    use tokio::time::timeout;
+    use tokio::time::{Duration, timeout};
 
     async fn services() -> Services {
         let cancel = CancellationToken::new();

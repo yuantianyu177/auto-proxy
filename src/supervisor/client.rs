@@ -7,7 +7,7 @@ use super::{ConnectionDescription, ConnectionPhase, StartResult};
 use crate::timeouts::ConnectionTimeouts;
 use crate::{
     config::AppPaths,
-    error::{ApError, Result},
+    error::{ApError, Result, SupervisorError},
 };
 use std::{
     fs,
@@ -156,7 +156,7 @@ pub async fn wait_until_inactive(
                             | ErrorKind::NotConnected
                             | ErrorKind::UnexpectedEof
                     ) => {}
-                Err(error) if error.code() == "AP_SUPERVISOR_IPC_TIMEOUT" => {}
+                Err(ApError::Supervisor(SupervisorError::IpcTimeout(_))) => {}
                 Err(error) => break Err(error),
             }
             sleep(Duration::from_millis(50)).await;
@@ -324,23 +324,21 @@ pub(super) async fn send_request_to_path(
         }
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => {
-            return Err(ApError::coded(
-                "AP_SUPERVISOR_IPC_TIMEOUT",
-                format!(
-                    "Timed out connecting to supervisor socket {}",
-                    path.display()
-                ),
-            ));
+            return Err(SupervisorError::IpcTimeout(format!(
+                "Timed out connecting to supervisor socket {}",
+                path.display()
+            ))
+            .into());
         }
     };
     timeout(IPC_TIMEOUT, write_json_frame(&mut stream, &request))
         .await
-        .map_err(|_| ApError::coded("AP_SUPERVISOR_IPC_TIMEOUT", "Supervisor write timed out"))??;
+        .map_err(|_| SupervisorError::IpcTimeout("Supervisor write timed out".into()))??;
     let reply = timeout(
         IPC_TIMEOUT,
         read_json_frame::<_, SupervisorReply>(&mut stream, RESPONSE_LIMIT),
     )
     .await
-    .map_err(|_| ApError::coded("AP_SUPERVISOR_IPC_TIMEOUT", "Supervisor response timed out"))??;
+    .map_err(|_| SupervisorError::IpcTimeout("Supervisor response timed out".into()))??;
     Ok(Some(reply))
 }

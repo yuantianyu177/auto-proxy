@@ -226,7 +226,17 @@ impl SshOptions {
         control_socket: PathBuf,
         forwards: &[RemoteForward],
     ) -> Result<Self> {
-        if connection.proxies.len() != forwards.len() {
+        let ports = forwards
+            .iter()
+            .map(|forward| forward.remote_port)
+            .collect::<std::collections::BTreeSet<_>>();
+        if ports.len() != forwards.len()
+            || ports.len() != connection.proxies.len()
+            || connection
+                .proxies
+                .iter()
+                .any(|mapping| !ports.contains(&mapping.remote_port))
+        {
             return Err(ApError::coded(
                 "AP_GATEWAY_START_FAILED",
                 "Each proxy mapping requires one local gateway",

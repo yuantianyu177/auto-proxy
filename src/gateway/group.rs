@@ -1,7 +1,7 @@
 //! Bind a gateway and its remote port together before starting SSH.
 use super::{GatewayCredential, bind_listener, run_accept_loop};
 use crate::{
-    error::{ApError, Result},
+    error::{ApError, Result, SupervisorError},
     model::{ProxyMapping, RemoteForward},
     secrets::ProxyCredential,
 };
@@ -88,7 +88,7 @@ impl GatewayGroup {
             Some(Err(_)) => "A proxy listener task failed".to_owned(),
             None => "No proxy listeners remain".to_owned(),
         };
-        ApError::coded("AP_GATEWAY_LISTENER_FAILED", message)
+        SupervisorError::GatewayFailed(message).into()
     }
 
     pub fn stop(&self) {

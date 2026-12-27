@@ -1,5 +1,6 @@
 use super::client::send_request_to_path;
 use super::ipc::*;
+use super::retry::supports_automatic_reconnect;
 use super::*;
 use crate::gateway::GatewayGroup;
 use crate::model::{ProxyMapping, ProxyProtocol, ResolvedSshConfig};
@@ -112,7 +113,7 @@ async fn cancelled_startup_reports_cancellation_and_releases_the_socket() {
     let Err(error) = response.await.unwrap() else {
         panic!("cancelled supervisor reported readiness");
     };
-    assert_eq!(error.code, CONNECTION_CANCELLED_CODE);
+    assert_eq!(error.code, SupervisorError::CANCELLED_CODE);
     assert!(!supervisor_socket_path(&paths, "dev").exists());
     let _replacement = bind_supervisor(&paths, "dev").unwrap();
 }
@@ -139,7 +140,9 @@ async fn ssh_forwards_require_one_gateway_per_mapping_in_configuration_order() {
         )
     };
     assert_eq!(options(1).unwrap_err().code(), "AP_GATEWAY_START_FAILED");
-    let forwards = options(2).unwrap().forwards;
+    let full = options(2).unwrap();
+    assert_eq!(full.startup_timeout, Duration::from_secs(25));
+    let forwards = full.forwards;
     assert_eq!(forwards.len(), 2);
     assert_eq!(forwards[0].remote_port, 17890);
     assert_eq!(
@@ -524,4 +527,21 @@ async fn concurrent_start_waits_for_the_same_instance_to_be_ready() {
     );
     shared.cancel.cancel();
     server.await.unwrap().unwrap();
+}
+
+#[test]
+fn typed_failures_keep_the_existing_wire_code_and_sanitized_message() {
+    use crate::ssh::SshError;
+    for error in [
+        ApError::from(SshError::AuthenticationFailed),
+        SshError::StartTimeout.into(),
+        SupervisorError::IpcFailed.into(),
+        ApError::cancelled(),
+    ] {
+        let wire = WireError::from_error(&error);
+        assert_eq!(wire.code, error.code());
+        let decoded: WireError =
+            serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(decoded.into_error().to_string(), error.to_string());
+    }
 }

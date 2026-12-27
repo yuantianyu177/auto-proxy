@@ -2,7 +2,7 @@
 use super::{ConnectionDescription, SharedSupervisor, StartResult};
 use crate::{
     config::AppPaths,
-    error::{ApError, Result},
+    error::{ApError, Result, SupervisorError},
     model::ResolvedConnection,
     presentation::EnvironmentBlock,
     secrets::SshPassword,
@@ -80,6 +80,8 @@ impl WireError {
         let message = match error {
             ApError::Coded { message, .. } => message.clone(),
             ApError::Io(_) => error.to_string(),
+            ApError::Ssh(error) => error.to_string(),
+            ApError::Supervisor(error) => error.to_string(),
         };
         Self {
             code: error.code().to_owned(),
@@ -289,10 +291,9 @@ pub(super) fn bind_supervisor(paths: &AppPaths, name: &str) -> Result<Supervisor
     lease.set_permissions(fs::Permissions::from_mode(0o600))?;
     if let Err(error) = FileExt::try_lock_exclusive(&lease) {
         if error.kind() == ErrorKind::WouldBlock {
-            return Err(ApError::coded(
-                "AP_CONNECTION_ACTIVE",
-                format!("Connection {name:?} is already active"),
-            ));
+            return Err(
+                SupervisorError::Active(format!("Connection {name:?} is already active")).into(),
+            );
         }
         return Err(ApError::coded(
             "AP_SUPERVISOR_LEASE_FAILED",

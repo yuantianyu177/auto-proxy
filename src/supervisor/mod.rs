@@ -7,6 +7,7 @@
 
 mod client;
 mod ipc;
+mod retry;
 mod runtime;
 mod state;
 #[cfg(test)]
@@ -15,7 +16,7 @@ mod tests;
 use crate::timeouts::ConnectionTimeouts;
 use crate::{
     config::{AppPaths, validate_resolved_auth},
-    error::{ApError, Result},
+    error::{ApError, Result, SupervisorError},
     model::{ResolvedConnection, ResolvedSshAuth},
     presentation::{EnvironmentBlock, print_environment},
     secrets::SshPassword,
@@ -36,8 +37,6 @@ use std::{os::unix::process::CommandExt as _, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::oneshot, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-const CONNECTION_CANCELLED_CODE: &str = "AP_CONNECTION_CANCELLED";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -154,7 +153,7 @@ pub async fn start_background(
 
     match readiness {
         Readiness::Ready { connection } => Ok(connection),
-        Readiness::Error { error } if error.code == "AP_CONNECTION_ACTIVE" => {
+        Readiness::Error { error } if error.code == SupervisorError::ACTIVE_CODE => {
             // A concurrent start won the per-connection lease. Its socket may
             // still be between bind and readiness, so retry the private IPC.
             for _ in 0..100 {
@@ -184,10 +183,11 @@ pub async fn start_foreground(
     paths: &AppPaths,
 ) -> Result<()> {
     if describe_one(&snapshot.name, paths).await?.is_some() {
-        return Err(ApError::coded(
-            "AP_CONNECTION_ACTIVE",
-            format!("Connection {:?} is already active", snapshot.name),
-        ));
+        return Err(SupervisorError::Active(format!(
+            "Connection {:?} is already active",
+            snapshot.name
+        ))
+        .into());
     }
 
     let cancel = CancellationToken::new();
@@ -212,7 +212,7 @@ pub async fn start_foreground(
         }
         Ok(Err(error)) => {
             signal_task.abort();
-            let cancelled = error.code == CONNECTION_CANCELLED_CODE;
+            let cancelled = error.code == SupervisorError::CANCELLED_CODE;
             let result = task
                 .await
                 .map_err(|error| ApError::coded("AP_SUPERVISOR_TASK", error.to_string()))?;
@@ -302,8 +302,4 @@ fn validate_runtime_password(
             "An SSH password was supplied for a key-authenticated connection",
         )),
     }
-}
-
-fn supports_automatic_reconnect(auth: &ResolvedSshAuth) -> bool {
-    matches!(auth, ResolvedSshAuth::Key { .. })
 }

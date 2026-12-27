@@ -116,13 +116,14 @@ After changing the toolchain or task tool versions, run `mise lock` and include 
 
 | Code | Responsibility |
 | --- | --- |
-| `src/main.rs`, `src/cli.rs`, `src/presentation.rs` | Commands and terminal output |
+| `src/main.rs`, `src/cli.rs`, `src/presentation.rs` | Process setup, arguments and terminal output |
+| [src/application/](src/application/) | Connect, restart, diagnostics, status and shutdown commands |
 | `src/model.rs`, `src/config.rs` | Configuration validation, connection snapshots and XDG paths |
 | `src/doctor.rs`, `src/error.rs` | Connection diagnostics and error codes |
 | [src/gateway/](src/gateway/) | Authentication, HTTP forwarding and SOCKS5 |
 | [src/ssh/](src/ssh/) | OpenSSH arguments, host keys, reverse forwards and process lifetime |
 | [src/askpass/](src/askpass/), `src/secrets.rs`, `src/process_security.rs` | Password handoff, platform-specific peer checks and credential handling |
-| [src/supervisor/](src/supervisor/) | Connection startup, reconnection, shutdown and private IPC |
+| [src/supervisor/](src/supervisor/) | Lifecycle state, bounded retry delays, task supervision and private IPC |
 | [tests/](tests/) | Protocol, CLI and opt-in SSH integration tests with shared fixtures in `tests/common/` |
 | [scripts/](scripts/) | Release packaging and verification, plus isolated SSH setup and publishing in `scripts/ci/` |
 
