@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      macos_intel:
+        description: Use an Intel macOS 26 runner for testing and both macOS builds
+        default: false
+        type: boolean
       version:
         description: Cargo package version; blank uses Cargo.toml (manual runs never publish)
         required: false
@@ -16,7 +20,7 @@ permissions:
 
 concurrency:
   # A newer dry run on a branch must not displace an older pending commit.
-  group: release-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.macos_intel && '-intel' || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -106,6 +110,7 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/ci.yml
     with:
+      macos_intel: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_intel }}
       run_throughput: false
       enforce_throughput: false
 
@@ -161,7 +166,7 @@ jobs:
         target:
           - x86_64-apple-darwin
           - aarch64-apple-darwin
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Check out source

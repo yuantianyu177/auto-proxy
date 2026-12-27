@@ -8,6 +8,10 @@ on:
   merge_group:
   workflow_dispatch:
     inputs:
+      macos_intel:
+        description: Use an Intel macOS 26 runner if Apple Silicon capacity is limited
+        default: false
+        type: boolean
       run_throughput:
         description: Record gateway throughput against raw OpenSSH
         required: false
@@ -20,6 +24,9 @@ on:
         type: boolean
   workflow_call:
     inputs:
+      macos_intel:
+        default: false
+        type: boolean
       run_throughput:
         required: false
         default: false
@@ -34,7 +41,7 @@ permissions:
 
 concurrency:
   # Separate manual checks of different commits, including calls from Release.
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.number || github.ref }}${{ inputs.macos_intel && '-intel' || '' }}
   cancel-in-progress: true
 
 defaults:
@@ -87,7 +94,7 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-26
+          - ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -114,7 +121,7 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-26
+          - ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
