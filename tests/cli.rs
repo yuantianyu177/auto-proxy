@@ -45,6 +45,22 @@ fn invalid_config_stops_startup_before_a_supervisor_is_created() {
 }
 
 #[test]
+fn malformed_configuration_does_not_print_secret_values() {
+    let cli = CliSandbox::new();
+    for config in [
+        "version = 2\n[dev]\npassword = \"private-value",
+        "version = 2\n[connections.dev.ssh]\npassword = \"private-value\"\n",
+        "version = \"private-value\"\n",
+    ] {
+        cli.write_config(config);
+        let error = cli.failure(["dev"]);
+        assert!(error.contains("AP_CONFIG_PARSE_FAILED"));
+        assert!(error.contains("line ") && error.contains("column "));
+        assert!(!error.contains("private-value"));
+    }
+}
+
+#[test]
 fn password_flags_are_rejected_without_echoing_the_value() {
     let cli = CliSandbox::new();
     let secret = "top-secret";

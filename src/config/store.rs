@@ -58,9 +58,20 @@ impl ConfigStore {
         }
 
         let config: Config = toml::from_str(&text).map_err(|error| {
+            // TOML diagnostics can quote the entire source line or rejected
+            // value, including a password entered in an unsupported field.
+            let location = error
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|prefix| {
+                    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    format!(" at line {line}, column {column}")
+                })
+                .unwrap_or_default();
             ApError::coded(
                 "AP_CONFIG_PARSE_FAILED",
-                format!("Invalid configuration: {error}"),
+                format!("Invalid configuration{location}. Check TOML syntax, field names and value types against config.example.toml."),
             )
         })?;
         config.validate()?;
