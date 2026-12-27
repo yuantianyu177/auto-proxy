@@ -11,6 +11,8 @@ Linux binaries must be statically linked. macOS binaries use only an ad-hoc sign
 
 Each archive contains one directory with exactly `ap`, `README.md`, `RELEASING.md`, `CHANGELOG.md`, `config.example.toml`, `LICENSE`, `LICENSE-MIT`, and `LICENSE-APACHE`. A bundle contains exactly four archives and `SHA256SUMS`. [verify-release-bundle.sh](scripts/verify-release-bundle.sh) checks hashes, membership, file types, permissions, architectures, and Linux static linking.
 
+The packaging, checksum and verification scripts share [release-common.sh](scripts/release-common.sh). When changing supported platforms, keep its targets and binary format checks in sync with the workflow build matrices. Run packaging commands from the repository root.
+
 ## Validate
 
 From a source checkout, complete the [development setup](README.md#development) and run the local checks.

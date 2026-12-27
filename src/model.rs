@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -203,7 +203,7 @@ impl SshConfig {
             self.connect_timeout_seconds,
         )?;
         if let Some(identity_file) = &self.identity_file {
-            validate_absolute_path("SSH identity_file", identity_file, true)?;
+            validate_identity_path(identity_file)?;
         }
         Ok(())
     }
@@ -248,11 +248,8 @@ impl ResolvedConnection {
             &self.ssh.user,
             self.ssh.connect_timeout_seconds,
         )?;
-        match &self.ssh.auth {
-            ResolvedSshAuth::Key { identity_file } => {
-                validate_absolute_path("SSH identity_file", identity_file, true)?
-            }
-            ResolvedSshAuth::Password => {}
+        if let ResolvedSshAuth::Key { identity_file } = &self.ssh.auth {
+            validate_identity_path(identity_file)?;
         }
         validate_proxy_mappings(&self.name, &self.proxies)
     }
@@ -419,18 +416,14 @@ pub fn validate_ssh_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_absolute_path(label: &str, path: &std::path::Path, reject_tokens: bool) -> Result<()> {
+fn validate_identity_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
-        return Err(invalid_config(format!("{label} must be an absolute path")));
+        return Err(invalid_config("SSH identity_file must be an absolute path"));
     }
-    #[cfg(unix)]
-    if reject_tokens {
-        use std::os::unix::ffi::OsStrExt as _;
-        if path.as_os_str().as_bytes().contains(&b'%') {
-            return Err(invalid_config(format!(
-                "{label} must not contain OpenSSH '%' tokens"
-            )));
-        }
+    if path.as_os_str().as_encoded_bytes().contains(&b'%') {
+        return Err(invalid_config(
+            "SSH identity_file must not contain OpenSSH '%' tokens",
+        ));
     }
     Ok(())
 }
@@ -698,8 +691,10 @@ unexpected = true
     }
 
     #[test]
-    fn requires_an_absolute_authentication_path() {
+    fn requires_an_absolute_authentication_path_without_openssh_tokens() {
         assert!(ssh(Some("id_ed25519")).validate("dev").is_err());
+        assert!(ssh(Some("/keys/%h")).validate("dev").is_err());
+        assert!(ssh(Some("/keys/id_ed25519")).validate("dev").is_ok());
     }
 
     #[test]

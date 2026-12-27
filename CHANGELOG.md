@@ -7,16 +7,17 @@ This project follows Semantic Versioning.
 ### Added
 
 - Direct forwarding through the local machine's own network when a proxy mapping omits `local`, with local DNS resolution, HTTP forwarding, HTTPS CONNECT tunnels, and SOCKS5 IPv4/IPv6/domain targets. No separate local proxy software or proxy port is required; existing mappings with `local` keep their upstream proxy behavior.
+- Shared mise tasks for local builds, formatting, Clippy, tests and minimum Rust version checks. `mise run clean` removes host builds and generated docs while preserving downloaded CI bundles.
 
 ### Changed
 
 - Merge SSH and proxy fields into a single `[connection-name]` configuration table while retaining support for the nested v2 layout and multiple proxy mappings.
 - Verify unknown SSH host keys interactively during starts and restarts before detaching; keep changed keys rejected and suppress expected probe authentication failures.
 - Prefix connection status and proxy instructions with shell comments and tell users to copy and execute the exports in the remote shell.
-
-- Separate gateway protocols, OpenSSH setup/watchdog, and supervisor IPC/client operations into focused modules; reuse SSH target and authentication construction.
+- Separate gateway protocols, platform-specific AskPass checks, OpenSSH setup, watchdogs and supervisor lifecycle management into focused modules. Diagnostics and supervisors use the same SSH forwarding options.
 - Bound supervisor IPC concurrency and request lifetime, cancel pending requests on shutdown, and apply one timeout to the complete background startup handshake.
 - Handle concurrent runtime-directory creation and reject FIFO configuration/key paths without blocking.
+- Wait for the closing supervisor to release its socket even when a status probe is interrupted during shutdown.
 - GitHub Releases now publish only the four target archives and `SHA256SUMS`, with the version changelog rendered directly in the Release notes.
 
 ## [0.1.0] - 2026-07-28

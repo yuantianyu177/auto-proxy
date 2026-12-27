@@ -2,7 +2,8 @@
 use crate::{
     askpass::PasswordProvider,
     error::{ApError, Result},
-    model::{ResolvedConnection, ResolvedSshAuth, is_supported_loopback},
+    gateway::RunningGateway,
+    model::{MIN_REMOTE_PORT, ResolvedConnection, ResolvedSshAuth, is_supported_loopback},
     secrets::SshPassword,
 };
 use std::{
@@ -114,7 +115,7 @@ pub struct SshTarget {
     pub connect_timeout: Duration,
 }
 
-pub(crate) fn connection_target(
+pub(super) fn connection_target(
     connection: &ResolvedConnection,
     known_hosts: PathBuf,
 ) -> SshTarget {
@@ -127,7 +128,7 @@ pub(crate) fn connection_target(
     }
 }
 
-pub(crate) fn connection_auth(
+fn connection_auth(
     connection: &ResolvedConnection,
     password: Option<SshPassword>,
 ) -> Result<SshAuth> {
@@ -222,6 +223,35 @@ pub struct SshOptions {
 }
 
 impl SshOptions {
+    /// Both diagnostics and the supervisor start one gateway per mapping in
+    /// configuration order. Never silently omit a forward if the lists differ.
+    pub(crate) fn for_connection(
+        connection: &ResolvedConnection,
+        password: Option<SshPassword>,
+        known_hosts: PathBuf,
+        control_socket: PathBuf,
+        gateways: &[RunningGateway],
+    ) -> Result<Self> {
+        if connection.proxies.len() != gateways.len() {
+            return Err(ApError::coded(
+                "AP_GATEWAY_START_FAILED",
+                "Each proxy mapping requires one local gateway",
+            ));
+        }
+        let forwards = connection
+            .proxies
+            .iter()
+            .zip(gateways)
+            .map(|(mapping, gateway)| RemoteForward {
+                remote_port: mapping.remote_port,
+                local_gateway: gateway.listen_addr,
+            })
+            .collect();
+        let target = connection_target(connection, known_hosts);
+        let auth = connection_auth(connection, password)?;
+        Self::new(target, control_socket, forwards, auth)
+    }
+
     pub fn new(
         target: SshTarget,
         control_socket: PathBuf,
@@ -290,10 +320,13 @@ impl SshOptions {
         }
         let mut ports = std::collections::BTreeSet::new();
         for forward in &self.forwards {
-            if forward.remote_port < 1024 {
+            if forward.remote_port < MIN_REMOTE_PORT {
                 return Err(ApError::coded(
                     "AP_INVALID_REMOTE_PORT",
-                    format!("remote port {} is below 1024", forward.remote_port),
+                    format!(
+                        "remote port {} is below {MIN_REMOTE_PORT}",
+                        forward.remote_port
+                    ),
                 ));
             }
             if !is_supported_loopback(forward.local_gateway.ip()) {

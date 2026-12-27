@@ -8,6 +8,7 @@ fn help_describes_only_the_flat_cli_in_english() {
     for flag in ["-h", "--help"] {
         let help = cli.success([flag]);
         for expected in [
+            env!("CARGO_PKG_DESCRIPTION"),
             "Usage: ap [OPTIONS] [CONNECTION]",
             "-f, --foreground",
             "-d, --doctor",
@@ -23,6 +24,17 @@ fn help_describes_only_the_flat_cli_in_english() {
         assert!(!help.contains("internal-supervisor"));
         assert!(!help.contains("--password"));
     }
+}
+
+#[test]
+fn invalid_config_stops_startup_before_a_supervisor_is_created() {
+    let cli = CliSandbox::new();
+    cli.write_config("version = 0\n");
+    assert!(
+        cli.failure(["dev"])
+            .contains("AP_CONFIG_VERSION_UNSUPPORTED")
+    );
+    assert_eq!(cli.success(["-l"]), "No active connections.\n");
 }
 
 #[test]

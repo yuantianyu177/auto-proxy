@@ -12,12 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::AppPaths;
 use crate::error::{ApError, Result};
-use crate::gateway::{RunningGateway, start_mapping_gateway};
+use crate::gateway::{shutdown_gateways, start_mapping_gateway};
 use crate::model::{ProxyMapping, ProxyProtocol, ResolvedConnection, is_supported_loopback};
 use crate::secrets::{ProxyCredential, SshPassword};
 use crate::ssh::{
-    RemoteForward, SshMaster, SshOptions, connection_auth, connection_target, ensure_host_key,
-    remove_loader_environment, system_ssh_executable,
+    SshMaster, SshOptions, ensure_host_key, remove_loader_environment, system_ssh_executable,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -257,7 +256,7 @@ async fn check_remote_forward(
     paths.ensure_known_hosts()?;
     let credential = ProxyCredential::generate()?;
     let cancel = CancellationToken::new();
-    let mut gateways = Vec::<RunningGateway>::new();
+    let mut gateways = Vec::with_capacity(connection.proxies.len());
     for mapping in &connection.proxies {
         match start_mapping_gateway(mapping, &credential, cancel.clone()).await {
             Ok(gateway) => gateways.push(gateway),
@@ -267,31 +266,20 @@ async fn check_remote_forward(
             }
         }
     }
-    let forwards = connection
-        .proxies
-        .iter()
-        .zip(&gateways)
-        .map(|(mapping, gateway)| RemoteForward {
-            remote_port: mapping.remote_port,
-            local_gateway: gateway.listen_addr,
-        })
-        .collect::<Vec<_>>();
-    let target = connection_target(connection, paths.known_hosts_file.clone());
-    let auth = connection_auth(connection, password)?;
-    let options = SshOptions::new(target, paths.doctor_control_socket(), forwards, auth)?;
-    let result = match SshMaster::start(options).await {
-        Ok(master) => master.shutdown().await,
-        Err(error) => Err(error),
-    };
+    let result = async {
+        let options = SshOptions::for_connection(
+            connection,
+            password,
+            paths.known_hosts_file.clone(),
+            paths.doctor_control_socket(),
+            &gateways,
+        )?;
+        SshMaster::start(options).await?.shutdown().await
+    }
+    .await;
     cancel.cancel();
     shutdown_gateways(gateways).await;
     result
-}
-
-async fn shutdown_gateways(gateways: Vec<RunningGateway>) {
-    for gateway in gateways {
-        gateway.shutdown().await;
-    }
 }
 
 #[cfg(test)]

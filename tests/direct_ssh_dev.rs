@@ -15,7 +15,7 @@ use std::{net::SocketAddr, time::Duration};
 use auto_proxy::{
     gateway::{GatewayCredential, start_gateway},
     model::ProxyProtocol,
-    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, system_ssh_executable},
+    ssh::{SshMaster, system_ssh_executable},
 };
 use base64::{
     Engine as _,
@@ -79,25 +79,13 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
 
     let (http_remote_port, socks_remote_port) = distinct_high_ports();
     let temporary = tempfile::tempdir_in("/tmp").expect("failed to create private temp directory");
-    let options = SshOptions::new(
-        target.target.clone(),
+    let options = target.options(
         temporary.path().join("master.sock"),
-        vec![
-            RemoteForward {
-                remote_port: http_remote_port,
-                local_gateway: http_gateway.listen_addr,
-            },
-            RemoteForward {
-                remote_port: socks_remote_port,
-                local_gateway: socks_gateway.listen_addr,
-            },
+        [
+            (http_remote_port, http_gateway.listen_addr),
+            (socks_remote_port, socks_gateway.listen_addr),
         ],
-        SshAuth::Key {
-            identity_file: target.identity_file.clone(),
-        },
-    )
-    .expect("failed to construct SSH options")
-    .with_ap_executable(env!("CARGO_BIN_EXE_ap"));
+    );
     let master = SshMaster::start(options.clone())
         .await
         .expect("failed to establish direct reverse forwards");
@@ -227,7 +215,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     }
     let target = key_target_from_env(HOST_ENV, PORT_ENV, USER_ENV, KNOWN_HOSTS_ENV, IDENTITY_ENV);
     let cli = cli_fixture::CliSandbox::new();
-    let paths = cli.paths();
+    let paths = &cli.paths;
     paths.ensure_known_hosts().unwrap();
     std::fs::copy(&target.target.known_hosts, &paths.known_hosts_file).unwrap();
     let (first_port, second_port) = distinct_high_ports();
@@ -258,12 +246,12 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
         first.join().unwrap();
         second.join().unwrap();
     });
-    let first = supervisor::environment_one("dev", &paths)
+    let first = supervisor::environment_one("dev", paths)
         .await
         .unwrap()
         .unwrap();
     cli.success(["dev"]);
-    let repeated = supervisor::environment_one("dev", &paths)
+    let repeated = supervisor::environment_one("dev", paths)
         .await
         .unwrap()
         .unwrap();
@@ -314,7 +302,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
             .contains("AP_CONFIG_VERSION_UNSUPPORTED")
     );
     assert_eq!(
-        supervisor::describe_one("dev", &paths)
+        supervisor::describe_one("dev", paths)
             .await
             .unwrap()
             .unwrap()
@@ -327,7 +315,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     assert_eq!(unsafe { libc::kill(old_pid as i32, libc::SIGKILL) }, 0);
     let recovered = timeout(Duration::from_secs(25), async {
         loop {
-            let current = supervisor::environment_one("dev", &paths)
+            let current = supervisor::environment_one("dev", paths)
                 .await
                 .unwrap()
                 .unwrap();
@@ -353,7 +341,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     config.connections.get_mut("dev").unwrap().proxies[0].remote_port = second_port;
     cli.write_config(&toml::to_string(&config).unwrap());
     cli.success(["dev", "-r"]);
-    let restarted = supervisor::environment_one("dev", &paths)
+    let restarted = supervisor::environment_one("dev", paths)
         .await
         .unwrap()
         .unwrap();
@@ -378,7 +366,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
 
     cli.success(["-l"]);
     cli.success(["-r"]);
-    let global_restart = supervisor::environment_one("dev", &paths)
+    let global_restart = supervisor::environment_one("dev", paths)
         .await
         .unwrap()
         .unwrap();
@@ -389,7 +377,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     assert!(token(&global_restart) != new_auth);
     cli.success(["-c"]);
     assert!(
-        supervisor::describe_one("dev", &paths)
+        supervisor::describe_one("dev", paths)
             .await
             .unwrap()
             .is_none()
@@ -408,7 +396,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
                 foreground.try_wait().unwrap().is_none(),
                 "foreground exited before readiness"
             );
-            if supervisor::describe_one("dev", &paths)
+            if supervisor::describe_one("dev", paths)
                 .await
                 .unwrap()
                 .is_some_and(|description| description.phase == ConnectionPhase::Connected)
@@ -420,7 +408,7 @@ async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_res
     })
     .await
     .expect("foreground did not become ready");
-    assert!(supervisor::close_one("dev", &paths).await.unwrap());
+    assert!(supervisor::close_one("dev", paths).await.unwrap());
     assert!(
         timeout(Duration::from_secs(5), foreground.wait())
             .await

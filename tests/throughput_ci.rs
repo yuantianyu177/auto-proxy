@@ -10,7 +10,6 @@ mod common;
 
 use std::{
     io::{Error, ErrorKind},
-    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -18,7 +17,7 @@ use std::{
 use auto_proxy::{
     gateway::{GatewayCredential, start_gateway},
     model::ProxyProtocol,
-    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, system_ssh_executable},
+    ssh::{SshMaster, system_ssh_executable},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
@@ -32,8 +31,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    DirectKeyTarget, choose_local_ports, distinct_high_ports, key_target_from_env,
-    spawn_local_forward, wait_for_local_forward,
+    choose_local_ports, distinct_high_ports, key_target_from_env, spawn_local_forward,
+    wait_for_local_forward,
 };
 
 const RUN_ENV: &str = "AP_RUN_THROUGHPUT_TEST";
@@ -104,17 +103,13 @@ async fn connect_gateway_throughput_tracks_raw_openssh() {
     let temporary = tempfile::tempdir().expect("failed to create private test directory");
     let raw_control = temporary.path().join("raw-master.sock");
     let gateway_control = temporary.path().join("gateway-master.sock");
-    let raw_master = SshMaster::start(options(&target, raw_remote_port, echo_addr, &raw_control))
+    let raw_master = SshMaster::start(target.options(&raw_control, [(raw_remote_port, echo_addr)]))
         .await
         .expect("failed to establish raw baseline reverse forward");
-    let gateway_master = SshMaster::start(options(
-        &target,
-        gateway_remote_port,
-        gateway_addr,
-        &gateway_control,
-    ))
-    .await
-    .expect("failed to establish gateway reverse forward");
+    let gateway_master =
+        SshMaster::start(target.options(&gateway_control, [(gateway_remote_port, gateway_addr)]))
+            .await
+            .expect("failed to establish gateway reverse forward");
 
     let local_ports = choose_local_ports(2).await;
     let mut local_forward = spawn_local_forward(
@@ -479,27 +474,6 @@ async fn read_headers(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(headers)
-}
-
-fn options(
-    target: &DirectKeyTarget,
-    remote_port: u16,
-    local_endpoint: std::net::SocketAddr,
-    control_socket: &Path,
-) -> SshOptions {
-    SshOptions::new(
-        target.target.clone(),
-        control_socket.to_owned(),
-        vec![RemoteForward {
-            remote_port,
-            local_gateway: local_endpoint,
-        }],
-        SshAuth::Key {
-            identity_file: target.identity_file.clone(),
-        },
-    )
-    .expect("failed to construct SSH options")
-    .with_ap_executable(env!("CARGO_BIN_EXE_ap"))
 }
 
 async fn assert_remote_closed(child: &mut Child, local_port: u16) {

@@ -3,7 +3,7 @@ name = "auto-proxy"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Share local HTTP and SOCKS5 proxies with SSH-reachable hosts"
+description = "Share this machine's network or a local proxy with an SSH-reachable host"
 license = "MIT OR Apache-2.0"
 
 [[bin]]

@@ -10,6 +10,14 @@ run = "cargo build --locked"
 description = "Build the optimized binary in target/release"
 run = "cargo build --locked --release"
 
+[tasks.clean]
+description = "Remove local Cargo builds and generated docs, preserving downloaded CI bundles"
+run = [
+  "cargo clean --target-dir target --profile dev",
+  "cargo clean --target-dir target --release",
+  "cargo clean --target-dir target --doc",
+]
+
 [tasks.ap]
 description = "Run ap with the supplied arguments"
 run = "cargo run --locked --"

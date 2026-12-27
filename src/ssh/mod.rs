@@ -13,13 +13,11 @@ use crate::{
     config::ensure_control_dir,
     error::{ApError, Result},
 };
+pub(crate) use options::remove_loader_environment;
 pub use options::{
     RemoteForward, SshAuth, SshOptions, SshTarget, build_master_args, system_ssh_executable,
 };
-pub(crate) use options::{
-    connection_auth, connection_target, option_with_path, remove_loader_environment,
-};
-use options::{format_forward, validate_ssh_executable};
+use options::{connection_target, format_forward, option_with_path, validate_ssh_executable};
 use std::{
     fs,
     os::{

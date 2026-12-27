@@ -7,7 +7,7 @@ use crate::error::{ApError, Result};
 
 const PROXY_USERNAME: &str = "ap";
 const PROXY_PASSWORD_BYTES: usize = 32;
-const MAX_SSH_PASSWORD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SSH_PASSWORD_BYTES: usize = 64 * 1024;
 
 /// An SSH password owned only by one authentication attempt.
 ///

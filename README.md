@@ -103,18 +103,26 @@ mise run fmt         # Format Rust sources in place
 mise run test        # Run the default tests
 mise run msrv        # Check compatibility with the minimum supported Rust version
 mise run release     # Build target/release/ap
+mise run clean       # Remove host builds and generated Rust documentation
 ```
+
+The clean task removes `target/debug/`, `target/release/` and `target/doc/`, including the built binaries. It preserves downloaded bundles in `target/ci-artifacts/`, packaged releases in `dist/` and cross-compiled builds.
 
 After changing the toolchain or task tool versions, run `mise lock` and include the updated `mise.lock` in the same change.
 
+### Project layout
+
 | Code | Responsibility |
 | --- | --- |
-| `main.rs`, `cli.rs`, `presentation.rs` | Commands and terminal output |
-| `model.rs`, `config.rs` | Validated configuration snapshots and paths |
-| `gateway/` | Authentication, HTTP forwarding and SOCKS5 |
-| `ssh/`, `askpass.rs` | OpenSSH arguments, process lifetime and password handoff |
-| `supervisor/` | Connection lifetime, reconnection and private IPC |
-| `tests/` | Protocol, CLI and opt-in SSH integration tests |
+| `src/main.rs`, `src/cli.rs`, `src/presentation.rs` | Commands and terminal output |
+| `src/model.rs`, `src/config.rs` | Configuration validation, connection snapshots and XDG paths |
+| `src/doctor.rs`, `src/error.rs` | Connection diagnostics and error codes |
+| [src/gateway/](src/gateway/) | Authentication, HTTP forwarding and SOCKS5 |
+| [src/ssh/](src/ssh/) | OpenSSH arguments, host keys, reverse forwards and process lifetime |
+| [src/askpass/](src/askpass/), `src/secrets.rs`, `src/process_security.rs` | Password handoff, platform-specific peer checks and credential handling |
+| [src/supervisor/](src/supervisor/) | Connection startup, reconnection, shutdown and private IPC |
+| [tests/](tests/) | Protocol, CLI and opt-in SSH integration tests with shared fixtures in `tests/common/` |
+| [scripts/](scripts/) | Release packaging and verification, plus isolated SSH setup and publishing in `scripts/ci/` |
 
 ## GitHub Actions
 

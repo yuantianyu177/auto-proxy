@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+use auto_proxy::config::AppPaths;
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -11,6 +12,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub(crate) struct CliSandbox {
     _temporary: TempDir,
+    pub(crate) paths: AppPaths,
     config_home: PathBuf,
     state_home: PathBuf,
     runtime_dir: PathBuf,
@@ -26,24 +28,27 @@ impl CliSandbox {
         let state_home = temporary.path().join("state");
         let runtime_dir = temporary.path().join("runtime");
 
-        fs::create_dir_all(config_home.join("ap")).expect("create XDG config directory");
+        let paths = AppPaths::from_xdg_dirs(&config_home, &state_home, &runtime_dir).unwrap();
+        fs::create_dir_all(&paths.config_dir).expect("create XDG config directory");
         fs::create_dir_all(&state_home).expect("create XDG state directory");
         fs::create_dir_all(&runtime_dir).expect("create XDG runtime directory");
         #[cfg(unix)]
         fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
             .expect("make XDG runtime directory private");
 
-        let config_file = config_home.join("ap/config.toml");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(config_file).expect("create isolated config");
+        let mut file = options
+            .open(&paths.config_file)
+            .expect("create isolated config");
         file.write_all(b"version = 2\n\n[connections]\n")
             .expect("write isolated config");
 
         Self {
             _temporary: temporary,
+            paths,
             config_home,
             state_home,
             runtime_dir,
@@ -112,28 +117,15 @@ impl CliSandbox {
         assert!(stderr.is_ascii(), "terminal output must be English ASCII");
         stderr
     }
-}
 
-impl CliSandbox {
-    #[allow(dead_code)]
-    pub(crate) fn paths(&self) -> auto_proxy::config::AppPaths {
-        auto_proxy::config::AppPaths::from_xdg_dirs(
-            &self.config_home,
-            &self.state_home,
-            &self.runtime_dir,
-        )
-        .unwrap()
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn write_config(&self, text: &str) {
-        fs::write(self.paths().config_file, text).unwrap();
+        fs::write(&self.paths.config_file, text).unwrap();
     }
 }
 
 impl Drop for CliSandbox {
     fn drop(&mut self) {
-        let sockets = fs::read_dir(self.runtime_dir.join("ap")).is_ok_and(|entries| {
+        let sockets = fs::read_dir(&self.paths.runtime_dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 entry
                     .path()

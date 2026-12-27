@@ -1,9 +1,13 @@
 use super::client::send_request_to_path;
 use super::ipc::*;
 use super::*;
+use crate::gateway::{shutdown_gateways, start_mapping_gateway};
 use crate::model::{ProxyMapping, ProxyProtocol, ResolvedSshConfig};
+use crate::presentation::environment_blocks;
 use crate::secrets::ProxyCredential;
+use crate::ssh::SshOptions;
 use std::{fs, os::unix::fs::PermissionsExt};
+use std::{path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -94,6 +98,61 @@ fn only_key_authentication_can_reconnect_without_user_input() {
     assert!(supports_automatic_reconnect(&ResolvedSshAuth::Key {
         identity_file: PathBuf::from("/keys/id_ed25519"),
     }));
+}
+
+#[tokio::test]
+async fn cancelled_startup_reports_cancellation_and_releases_the_socket() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let (ready, response) = oneshot::channel();
+    let password = SshPassword::new("unused".into()).unwrap();
+    supervise(snapshot(), Some(password), paths.clone(), cancel, ready)
+        .await
+        .unwrap();
+
+    let Err(error) = response.await.unwrap() else {
+        panic!("cancelled supervisor reported readiness");
+    };
+    assert_eq!(error.code, CONNECTION_CANCELLED_CODE);
+    assert!(!supervisor_socket_path(&paths, "dev").exists());
+    let _replacement = bind_supervisor(&paths, "dev").unwrap();
+}
+
+#[tokio::test]
+async fn ssh_forwards_require_one_gateway_per_mapping_in_configuration_order() {
+    let mut connection = snapshot();
+    connection.proxies.push(ProxyMapping {
+        protocol: ProxyProtocol::Http,
+        local: None,
+        remote_port: 1080,
+    });
+    let credential = ProxyCredential::generate().unwrap();
+    let mut gateways = Vec::new();
+    for mapping in &connection.proxies {
+        let gateway = start_mapping_gateway(mapping, &credential, CancellationToken::new())
+            .await
+            .unwrap();
+        gateways.push(gateway);
+    }
+    let options = |count| {
+        SshOptions::for_connection(
+            &connection,
+            Some(SshPassword::new("unused".into()).unwrap()),
+            "/tmp/ap-known-hosts".into(),
+            "/tmp/ap-control.sock".into(),
+            &gateways[..count],
+        )
+    };
+    assert_eq!(options(1).unwrap_err().code(), "AP_GATEWAY_START_FAILED");
+    let forwards = options(2).unwrap().forwards;
+    assert_eq!(forwards.len(), 2);
+    assert_eq!(forwards[0].remote_port, 17890);
+    assert_eq!(forwards[0].local_gateway, gateways[0].listen_addr);
+    assert_eq!(forwards[1].remote_port, 1080);
+    assert_eq!(forwards[1].local_gateway, gateways[1].listen_addr);
+    shutdown_gateways(gateways).await;
 }
 
 #[test]

@@ -1,10 +1,11 @@
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
-use auto_proxy::ssh::SshTarget;
+use auto_proxy::ssh::{RemoteForward, SshAuth, SshOptions, SshTarget};
 use tokio::{
     net::{TcpListener, TcpStream},
     process::{Child, Command},
@@ -15,6 +16,32 @@ use tokio::{
 pub struct DirectKeyTarget {
     pub target: SshTarget,
     pub identity_file: PathBuf,
+}
+
+impl DirectKeyTarget {
+    pub fn options(
+        &self,
+        control_socket: impl Into<PathBuf>,
+        forwards: impl IntoIterator<Item = (u16, SocketAddr)>,
+    ) -> SshOptions {
+        let forwards = forwards
+            .into_iter()
+            .map(|(remote_port, local_gateway)| RemoteForward {
+                remote_port,
+                local_gateway,
+            })
+            .collect();
+        SshOptions::new(
+            self.target.clone(),
+            control_socket.into(),
+            forwards,
+            SshAuth::Key {
+                identity_file: self.identity_file.clone(),
+            },
+        )
+        .expect("failed to construct SSH options")
+        .with_ap_executable(env!("CARGO_BIN_EXE_ap"))
+    }
 }
 
 pub fn key_target_from_env(

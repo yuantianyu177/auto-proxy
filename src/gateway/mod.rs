@@ -129,6 +129,12 @@ impl RunningGateway {
     }
 }
 
+pub(crate) async fn shutdown_gateways(gateways: Vec<RunningGateway>) {
+    for gateway in gateways {
+        gateway.shutdown().await;
+    }
+}
+
 impl Drop for RunningGateway {
     fn drop(&mut self) {
         self.cancel.cancel();

@@ -13,7 +13,7 @@ use std::{path::Path, time::Duration};
 use auto_proxy::{
     gateway::{GatewayCredential, RunningGateway, start_gateway},
     model::ProxyProtocol,
-    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, system_ssh_executable},
+    ssh::{SshMaster, SshOptions, system_ssh_executable},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -255,19 +255,7 @@ fn options(
     gateway: std::net::SocketAddr,
     control_socket: &Path,
 ) -> SshOptions {
-    let mut options = SshOptions::new(
-        target.target.clone(),
-        control_socket.to_owned(),
-        vec![RemoteForward {
-            remote_port,
-            local_gateway: gateway,
-        }],
-        SshAuth::Key {
-            identity_file: target.identity_file.clone(),
-        },
-    )
-    .expect("failed to construct SSH options")
-    .with_ap_executable(env!("CARGO_BIN_EXE_ap"));
+    let mut options = target.options(control_socket, [(remote_port, gateway)]);
     options.startup_timeout = Duration::from_secs(6);
     options
 }

@@ -51,31 +51,17 @@ impl AppPaths {
         })?;
         require_absolute_xdg_path("HOME", &home)?;
 
-        let config_home = xdg_home("XDG_CONFIG_HOME", home.join(".config"))?;
-        let state_home = xdg_home("XDG_STATE_HOME", home.join(".local/state"))?;
-
+        let config_home = nonempty_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let state_home =
+            nonempty_env("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
         match nonempty_env("XDG_RUNTIME_DIR") {
-            Some(runtime_base) => {
-                require_absolute_xdg_path("XDG_RUNTIME_DIR", &runtime_base)?;
-                Self::from_parts(
-                    config_home,
-                    state_home,
-                    runtime_base.join("ap"),
-                    runtime_base,
-                    RuntimeLocation::Xdg,
-                )
-            }
-            None => {
-                let runtime_base = fallback_runtime_base();
-                let runtime_dir = runtime_base.join(format!("ap-{}", effective_uid()));
-                Self::from_parts(
-                    config_home,
-                    state_home,
-                    runtime_dir,
-                    runtime_base,
-                    RuntimeLocation::Fallback,
-                )
-            }
+            Some(runtime_base) => Self::from_xdg_dirs(config_home, state_home, runtime_base),
+            None => Self::from_parts(
+                config_home,
+                state_home,
+                fallback_runtime_base(),
+                RuntimeLocation::Fallback,
+            ),
         }
     }
 
@@ -88,17 +74,10 @@ impl AppPaths {
         state_home: impl Into<PathBuf>,
         runtime_base: impl Into<PathBuf>,
     ) -> Result<Self> {
-        let config_home = config_home.into();
-        let state_home = state_home.into();
-        let runtime_base = runtime_base.into();
-        require_absolute_xdg_path("XDG_CONFIG_HOME", &config_home)?;
-        require_absolute_xdg_path("XDG_STATE_HOME", &state_home)?;
-        require_absolute_xdg_path("XDG_RUNTIME_DIR", &runtime_base)?;
         Self::from_parts(
-            config_home,
-            state_home,
-            runtime_base.join("ap"),
-            runtime_base,
+            config_home.into(),
+            state_home.into(),
+            runtime_base.into(),
             RuntimeLocation::Xdg,
         )
     }
@@ -106,10 +85,18 @@ impl AppPaths {
     fn from_parts(
         config_home: PathBuf,
         state_home: PathBuf,
-        runtime_dir: PathBuf,
         runtime_base: PathBuf,
         runtime_location: RuntimeLocation,
     ) -> Result<Self> {
+        require_absolute_xdg_path("XDG_CONFIG_HOME", &config_home)?;
+        require_absolute_xdg_path("XDG_STATE_HOME", &state_home)?;
+        let runtime_dir = match runtime_location {
+            RuntimeLocation::Xdg => {
+                require_absolute_xdg_path("XDG_RUNTIME_DIR", &runtime_base)?;
+                runtime_base.join("ap")
+            }
+            RuntimeLocation::Fallback => runtime_base.join(format!("ap-{}", effective_uid())),
+        };
         let config_dir = config_home.join("ap");
         let state_dir = state_home.join("ap");
         let control_dir = runtime_dir.join("c");
@@ -478,16 +465,6 @@ fn validate_sticky_system_tmp(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn xdg_home(name: &str, fallback: PathBuf) -> Result<PathBuf> {
-    match nonempty_env(name) {
-        Some(path) => {
-            require_absolute_xdg_path(name, &path)?;
-            Ok(path)
-        }
-        None => Ok(fallback),
-    }
 }
 
 fn nonempty_env(name: &str) -> Option<PathBuf> {
