@@ -42,15 +42,15 @@ Before a stable release, test the packaged binaries on real target systems. Cove
 To package an existing target binary:
 
 ```bash
-bash scripts/package-release.sh aarch64-apple-darwin 0.1.0 \
+bash scripts/package-release.sh aarch64-apple-darwin 0.2.0 \
   target/aarch64-apple-darwin/release/ap dist
 ```
 
 Once all four archives exist:
 
 ```bash
-bash scripts/sha256sums.sh 0.1.0 dist
-bash scripts/verify-release-bundle.sh 0.1.0 dist
+bash scripts/sha256sums.sh 0.2.0 dist
+bash scripts/verify-release-bundle.sh 0.2.0 dist
 ```
 
 ## Publish

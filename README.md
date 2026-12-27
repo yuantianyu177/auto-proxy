@@ -22,6 +22,10 @@ ap -v
 
 Prebuilt Linux and macOS archives are available from GitHub Releases. Verify downloads against `SHA256SUMS`. macOS binaries have ad-hoc signatures and are not Developer ID signed or notarized. Gatekeeper may require manual approval. For Intel macOS builds, [build.rs](build.rs) requests an ad-hoc signature from the linker so local builds and tests also support process identity checks.
 
+## Upgrade from 0.1.0
+
+Run `ap -c` before replacing the executable and reconnect afterwards. If you have already upgraded, the new client can list and stop existing 0.1.0 supervisors. The nested v2 configuration still works. A repeated start now waits for the existing tunnel to become ready before it prints proxy credentials.
+
 ## Configure
 
 Create `${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml`:

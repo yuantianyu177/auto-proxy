@@ -4,27 +4,31 @@ This project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
-- Direct forwarding through the local machine's own network when a proxy mapping omits `local`, with local DNS resolution, HTTP forwarding, HTTPS CONNECT tunnels, and SOCKS5 IPv4/IPv6/domain targets. No separate local proxy software or proxy port is required; existing mappings with `local` keep their upstream proxy behavior.
-- Shared mise tasks for local builds, formatting, Clippy, tests and minimum Rust version checks. `mise run clean` removes host builds and generated docs while preserving downloaded CI bundles.
+- Omit `local` to forward HTTP, HTTPS CONNECT and SOCKS5 traffic directly through the local machine. It resolves destination names and needs no separate proxy software. Keep `local` to use an existing loopback proxy.
+- Define a connection in one `[name]` table. The nested v2 format and multiple mappings remain supported.
+- Check unknown SSH host keys interactively before detaching and reject changed keys.
 
 ### Changed
 
-- Wait for a specific instance to finish connecting or reconnecting before printing proxy credentials. Keep listing and closing available during startup.
-- Stop the SSH tunnel when a gateway or control listener fails. Retry transient connection errors for key-based connections and report permanent failures through `ap -l`.
-- Share startup deadlines and gateway management between diagnostics and the supervisor. Match reverse forwards by remote port.
-- Split configuration, connection models, OpenSSH control commands and CLI operations into focused modules while keeping existing public import paths.
-- Let manual CI and packaging runs for different commits on the same branch proceed independently. Allow an Intel macOS 26 runner when Apple Silicon runners are unavailable.
-- Apply an ad-hoc signature when linking Intel macOS builds so AskPass and the watchdog can verify the running process in local builds and tests.
-- Merge SSH and proxy fields into a single `[connection-name]` configuration table while retaining support for the nested v2 layout and multiple proxy mappings.
-- Verify unknown SSH host keys interactively during starts and restarts before detaching; keep changed keys rejected and suppress expected probe authentication failures.
-- Prefix connection status and proxy instructions with shell comments and tell users to copy and execute the exports in the remote shell.
-- Separate gateway protocols, platform-specific AskPass checks, OpenSSH setup, watchdogs and supervisor lifecycle management into focused modules. Diagnostics and supervisors use the same SSH forwarding options.
-- Bound supervisor IPC concurrency and request lifetime, cancel pending requests on shutdown, and apply one timeout to the complete background startup handshake.
-- Handle concurrent runtime-directory creation and reject FIFO configuration/key paths without blocking.
-- Handle simultaneous close requests for individual connections and groups. Check for socket release after an interrupted request without repeating the close against a replacement instance.
-- GitHub Releases now publish only the four target archives and `SHA256SUMS`, with the version changelog rendered directly in the Release notes.
+- A repeated start now waits for the same instance to finish connecting or reconnecting before returning proxy exports. Use `ap -l` to check progress and `ap <name> -c` to cancel. Status and instructions are shell comments.
+- Monitor the SSH master, local gateways and control listener together. Retry transient failures with key authentication and report permanent failures in `ap -l`. Automatic reconnection preserves the current configuration and proxy credentials.
+- Use the same gateway management and startup deadlines in diagnostics and normal connections. Match each reverse forward to its gateway by remote port.
+- Share mise tasks between local builds and GitHub Actions. Manual CI and packaging runs for separate commits have independent queues and support an optional Intel macOS runner.
+
+### Fixed
+
+- Handle concurrent starts, simultaneous close requests, interrupted status probes and replacement instances without leaking credentials or closing a replacement. The new client can list and stop supervisors started by 0.1.0.
+- Bound supervisor IPC requests, reject FIFO configuration and key files without blocking, and avoid echoing configuration values in TOML errors.
+- Apply an ad-hoc signature at link time on Intel macOS so local builds and tests can verify the identity of AskPass and watchdog processes.
+
+### Upgrading
+
+- Stop active connections with `ap -c` before replacing the executable, then start the connections you need again. Running supervisors keep their original code and configuration.
+- Rust library callers should review API changes. `ProxyMapping.local` is optional, gateway functions take `ProxyProtocol`, status uses `proxy_count` in place of traffic statistics, and SSH and supervisor errors have typed variants. CLI flags and configuration version 2 are unchanged.
 
 ## [0.1.0] - 2026-07-28
 
