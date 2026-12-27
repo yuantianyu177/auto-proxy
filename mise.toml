@@ -1,0 +1,48 @@
+[settings]
+# Use the same toolchain and components as rustup and CI.
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tasks.build]
+description = "Build the debug binary"
+run = "cargo build --locked"
+
+[tasks.release]
+description = "Build the optimized binary in target/release"
+run = "cargo build --locked --release"
+
+[tasks.clean]
+description = "Remove local Cargo builds and generated docs, preserving downloaded CI bundles"
+run = [
+  "cargo clean --target-dir target --profile dev",
+  "cargo clean --target-dir target --release",
+  "cargo clean --target-dir target --doc",
+]
+
+[tasks.ap]
+description = "Run ap with the supplied arguments"
+run = "cargo run --locked --"
+
+[tasks.fmt]
+description = "Format Rust sources"
+run = "cargo fmt --all"
+
+[tasks."fmt:check"]
+description = "Check Rust formatting without changing files"
+run = "cargo fmt --all --check"
+
+[tasks.lint]
+description = "Run Clippy and reject warnings"
+run = "cargo clippy --locked --all-targets --all-features -- -D warnings"
+
+[tasks.test]
+description = "Run the default test suite"
+run = "cargo test --locked --all-targets --all-features"
+
+[tasks.check]
+description = "Check formatting, run Clippy and run tests"
+depends = ["fmt:check", "lint", "test"]
+
+[tasks.msrv]
+description = "Check all targets on the minimum supported Rust version"
+tools = { rust = "1.88.0" }
+run = "cargo check --locked --all-targets --all-features"

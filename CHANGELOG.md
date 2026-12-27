@@ -4,9 +4,31 @@ This project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- Omit `local` to forward HTTP, HTTPS CONNECT and SOCKS5 traffic directly through the local machine. It resolves destination names and needs no separate proxy software. Keep `local` to use an existing loopback proxy.
+- Define a connection in one `[name]` table. The nested v2 format and multiple mappings remain supported.
+- Check unknown SSH host keys interactively before detaching and reject changed keys.
+
 ### Changed
 
-- GitHub Releases now publish only the four target archives and `SHA256SUMS`, with the version changelog rendered directly in the Release notes.
+- A repeated start now waits for the same instance to finish connecting or reconnecting before returning proxy exports. Use `ap -l` to check progress and `ap <name> -c` to cancel. Status and instructions are shell comments.
+- Monitor the SSH master, local gateways and control listener together. Retry transient failures with key authentication and report permanent failures in `ap -l`. Automatic reconnection preserves the current configuration and proxy credentials.
+- Use the same gateway management and startup deadlines in diagnostics and normal connections. Match each reverse forward to its gateway by remote port.
+- Share mise tasks between local builds and GitHub Actions. Manual CI and packaging runs for separate commits have independent queues and support an optional Intel macOS runner.
+
+### Fixed
+
+- Handle concurrent starts, simultaneous close requests, interrupted status probes and replacement instances without leaking credentials or closing a replacement. The new client can list and stop supervisors started by 0.1.0.
+- Bound supervisor IPC requests, reject FIFO configuration and key files without blocking, and avoid echoing configuration values in TOML errors.
+- Apply an ad-hoc signature at link time on Intel macOS so local builds and tests can verify the identity of AskPass and watchdog processes.
+
+### Upgrading
+
+- Stop active connections with `ap -c` before replacing the executable, then start the connections you need again. Running supervisors keep their original code and configuration.
+- Rust library callers should review API changes. `ProxyMapping.local` is optional, gateway functions take `ProxyProtocol`, status uses `proxy_count` in place of traffic statistics, and SSH and supervisor errors have typed variants. CLI flags and configuration version 2 are unchanged.
 
 ## [0.1.0] - 2026-07-28
 

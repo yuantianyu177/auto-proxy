@@ -6,28 +6,34 @@
 //! gateway and a local mock HTTP proxy. Every SSH process uses `-N -T`, so the
 //! remote host runs no command and needs neither software nor network access.
 
+mod common;
+
 use std::{
     io::{Error, ErrorKind},
-    path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
 
 use auto_proxy::{
-    gateway::{GatewayCredential, GatewayProtocol, start_gateway},
-    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, SshTarget, system_ssh_executable},
+    gateway::{GatewayCredential, start_gateway},
+    model::ProxyProtocol,
+    ssh::{SshMaster, system_ssh_executable},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::{Child, Command},
+    process::Child,
     sync::{Barrier, mpsc},
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+use common::{
+    choose_local_ports, distinct_high_ports, key_target_from_env, spawn_local_forward,
+    wait_for_local_forward,
+};
 
 const RUN_ENV: &str = "AP_RUN_THROUGHPUT_TEST";
 const HOST_ENV: &str = "AP_THROUGHPUT_SSH_HOST";
@@ -69,7 +75,7 @@ async fn connect_gateway_throughput_tracks_raw_openssh() {
         return;
     }
 
-    let target = key_target_from_env();
+    let target = key_target_from_env(HOST_ENV, PORT_ENV, USER_ENV, KNOWN_HOSTS_ENV, IDENTITY_ENV);
     let connections = bounded_env_usize(CONNECTIONS_ENV, DEFAULT_CONNECTIONS, 1, 128);
     let bytes_per_connection = bounded_env_usize(
         BYTES_ENV,
@@ -84,8 +90,7 @@ async fn connect_gateway_throughput_tracks_raw_openssh() {
     let (proxy_addr, proxy_task) = spawn_connect_echo_proxy().await;
     let proxy_token = "isolated-throughput-token";
     let gateway = start_gateway(
-        "throughput-connect",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         proxy_addr,
         GatewayCredential::new("ap", proxy_token),
         CancellationToken::new(),
@@ -98,17 +103,13 @@ async fn connect_gateway_throughput_tracks_raw_openssh() {
     let temporary = tempfile::tempdir().expect("failed to create private test directory");
     let raw_control = temporary.path().join("raw-master.sock");
     let gateway_control = temporary.path().join("gateway-master.sock");
-    let raw_master = SshMaster::start(options(&target, raw_remote_port, echo_addr, &raw_control))
+    let raw_master = SshMaster::start(target.options(&raw_control, [(raw_remote_port, echo_addr)]))
         .await
         .expect("failed to establish raw baseline reverse forward");
-    let gateway_master = SshMaster::start(options(
-        &target,
-        gateway_remote_port,
-        gateway_addr,
-        &gateway_control,
-    ))
-    .await
-    .expect("failed to establish gateway reverse forward");
+    let gateway_master =
+        SshMaster::start(target.options(&gateway_control, [(gateway_remote_port, gateway_addr)]))
+            .await
+            .expect("failed to establish gateway reverse forward");
 
     let local_ports = choose_local_ports(2).await;
     let mut local_forward = spawn_local_forward(
@@ -119,7 +120,7 @@ async fn connect_gateway_throughput_tracks_raw_openssh() {
             (local_ports[1], gateway_remote_port),
         ],
     );
-    wait_for_local_forward(&mut local_forward, local_ports[0]).await;
+    drop(wait_for_local_forward(&mut local_forward, local_ports[0]).await);
 
     // `ssh -L` can bind its local sockets just before the authenticated SSH
     // transport is ready to open channels. Verify both end-to-end paths (and
@@ -475,123 +476,6 @@ async fn read_headers(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(headers)
 }
 
-fn options(
-    target: &DirectKeyTarget,
-    remote_port: u16,
-    local_endpoint: std::net::SocketAddr,
-    control_socket: &Path,
-) -> SshOptions {
-    SshOptions::new(
-        target.target.clone(),
-        control_socket.to_owned(),
-        vec![RemoteForward {
-            remote_port,
-            local_gateway: local_endpoint,
-        }],
-        SshAuth::Key {
-            identity_file: target.identity_file.clone(),
-        },
-    )
-    .expect("failed to construct SSH options")
-    .with_ap_executable(env!("CARGO_BIN_EXE_ap"))
-}
-
-fn spawn_local_forward(
-    executable: &Path,
-    target: &DirectKeyTarget,
-    forwards: &[(u16, u16)],
-) -> Child {
-    let mut command = Command::new(executable);
-    command
-        .args([
-            "-F",
-            "/dev/null",
-            "-N",
-            "-T",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "ForwardX11=no",
-            "-o",
-            "PermitLocalCommand=no",
-            "-o",
-            "RemoteCommand=none",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-        ])
-        .arg("-p")
-        .arg(target.target.port.to_string())
-        .arg("-l")
-        .arg(&target.target.user)
-        .arg("-i")
-        .arg(&target.identity_file)
-        .arg("-o")
-        .arg("IdentitiesOnly=yes")
-        .arg("-o")
-        .arg("IdentityAgent=none")
-        .arg("-o")
-        .arg("PasswordAuthentication=no")
-        .arg("-o")
-        .arg("KbdInteractiveAuthentication=no")
-        .arg("-o")
-        .arg("GlobalKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            target.target.known_hosts.display()
-        ))
-        .arg("-o")
-        .arg("StrictHostKeyChecking=yes")
-        .arg("-o")
-        .arg("CanonicalizeHostname=no")
-        .arg("-o")
-        .arg("ProxyCommand=none")
-        .arg("-o")
-        .arg("ProxyJump=none")
-        .arg("-o")
-        .arg("KnownHostsCommand=none")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for (local_port, remote_port) in forwards {
-        command
-            .arg("-L")
-            .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"));
-    }
-    command.arg("--").arg(&target.target.host);
-    command
-        .spawn()
-        .expect("failed to start throughput local-forward SSH")
-}
-
-async fn wait_for_local_forward(child: &mut Child, local_port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .expect("failed to inspect local-forward SSH")
-        {
-            panic!("local-forward SSH exited before readiness: {status}");
-        }
-        if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "local-forward SSH did not become ready"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
 async fn assert_remote_closed(child: &mut Child, local_port: u16) {
     assert!(
         child
@@ -620,68 +504,6 @@ async fn assert_listener_closed(address: std::net::SocketAddr) {
         Ok(Ok(_)) => panic!("listener survived explicit cleanup"),
         Err(_) => panic!("listener cleanup check timed out"),
     }
-}
-
-async fn choose_local_ports(count: usize) -> Vec<u16> {
-    let mut listeners = Vec::with_capacity(count);
-    for _ in 0..count {
-        listeners.push(
-            TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("failed to reserve local-forward port"),
-        );
-    }
-    let ports = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect();
-    drop(listeners);
-    ports
-}
-
-fn distinct_high_ports() -> (u16, u16) {
-    let first = random_high_port();
-    loop {
-        let second = random_high_port();
-        if first != second {
-            return (first, second);
-        }
-    }
-}
-
-fn random_high_port() -> u16 {
-    let mut random = [0_u8; 2];
-    getrandom::fill(&mut random).expect("OS randomness unavailable");
-    40_000 + (u16::from_ne_bytes(random) % 20_000)
-}
-
-#[derive(Clone)]
-struct DirectKeyTarget {
-    target: SshTarget,
-    identity_file: PathBuf,
-}
-
-fn key_target_from_env() -> DirectKeyTarget {
-    DirectKeyTarget {
-        target: SshTarget {
-            host: required_env(HOST_ENV),
-            port: required_ssh_port(PORT_ENV),
-            user: required_env(USER_ENV),
-            known_hosts: PathBuf::from(required_env(KNOWN_HOSTS_ENV)),
-            connect_timeout: Duration::from_secs(10),
-        },
-        identity_file: PathBuf::from(required_env(IDENTITY_ENV)),
-    }
-}
-
-fn required_env(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"))
-}
-
-fn required_ssh_port(name: &str) -> u16 {
-    required_env(name)
-        .parse::<u16>()
-        .unwrap_or_else(|_| panic!("invalid SSH port in {name}"))
 }
 
 fn bounded_env_usize(name: &str, default: usize, minimum: usize, maximum: usize) -> usize {

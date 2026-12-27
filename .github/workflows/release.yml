@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      macos_intel:
+        description: Use an Intel macOS 26 runner for testing and both macOS builds
+        default: false
+        type: boolean
       version:
         description: Cargo package version; blank uses Cargo.toml (manual runs never publish)
         required: false
@@ -15,7 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # A newer dry run on a branch must not displace an older pending commit.
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.macos_intel && '-intel' || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -42,6 +47,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
       - id: release
         name: Validate version and release policy
         env:
@@ -104,6 +110,7 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/ci.yml
     with:
+      macos_intel: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_intel }}
       run_throughput: false
       enforce_throughput: false
 
@@ -125,15 +132,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+          cache-scope: release-${{ matrix.target }}
       - name: Install cross
         run: cargo install cross --locked --version 0.2.5
       - name: Build release binary
@@ -165,26 +166,20 @@ jobs:
         target:
           - x86_64-apple-darwin
           - aarch64-apple-darwin
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-scope: release-${{ matrix.target }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.target }}"
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - name: Build release binary
-        run: cargo build --locked --release --target "${{ matrix.target }}"
+        run: mise run release --target "${{ matrix.target }}"
       - name: Apply ad-hoc code signature
         run: |
           binary="target/${{ matrix.target }}/release/ap"
@@ -244,6 +239,7 @@ jobs:
           bash scripts/sha256sums.sh "${{ needs.prepare.outputs.version }}" dist
           bash scripts/verify-release-bundle.sh "${{ needs.prepare.outputs.version }}" dist
       - name: Upload release bundle
+        id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ needs.prepare.outputs.bundle_name }}
@@ -251,13 +247,69 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+      - name: Summarize verified artifacts
+        env:
+          BUNDLE_URL: ${{ steps.upload.outputs.artifact-url }}
+          BUNDLE_NAME: ${{ needs.prepare.outputs.bundle_name }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          {
+            printf '## [%s](%s)\n\n' "$BUNDLE_NAME" "$BUNDLE_URL"
+            printf 'Built from %s and verified for all four targets.\n\n' "$SOURCE_COMMIT"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              printf 'This dry run skips publication.\n\n'
+            fi
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke-linux:
+    name: Run packaged ${{ matrix.target }}
+    needs: [prepare, bundle]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Download the verified bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.prepare.outputs.bundle_name }}
+          path: dist
+      - name: Check the packaged CLI on its native architecture
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS)
+          base="ap-v${VERSION}-${TARGET}"
+          root="$(mktemp -d)"
+          trap 'rm -rf -- "$root"' EXIT
+          tar -xOzf "dist/$base.tar.gz" "$base/ap" > "$root/ap"
+          chmod 700 "$root/ap"
+          export HOME="$root" XDG_RUNTIME_DIR="$root/run"
+          export XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          "$root/ap" --version | grep -Fx "ap $VERSION"
+          "$root/ap" --help > /dev/null
+          "$root/ap" --list | grep -Fx 'No active connections.'
+          "$root/ap" --close | grep -Fx 'No active connections.'
 
   publish:
     name: Publish GitHub release
-    if: needs.prepare.outputs.publish == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
       - bundle
+      - smoke-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:

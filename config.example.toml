@@ -6,28 +6,36 @@
 
 version = 2
 
-# Key authentication.
-[connections.my-server.ssh]
+# Key authentication. This machine already has Internet access: ap forwards
+# requests directly through its network and resolves DNS here. No proxy
+# software or local proxy port is required.
+[my-server]
 host = "server.example.com"
 port = 22
 user = "alice"
 identity_file = "/home/alice/.ssh/id_ed25519"
 
-[[connections.my-server.proxies]]
 protocol = "mixed"
-local = "127.0.0.1:7890"
 remote_port = 17890
+# If you want to use an existing local proxy instead, uncomment:
+# local = "127.0.0.1:7890"
 
 # Password authentication. Omitting identity_file makes ap read the password
 # without echo from /dev/tty on every explicit start or restart. The password
 # is cleared immediately after the first authentication attempt. Password
 # connections end instead of reconnecting after SSH disconnects.
-[connections.password-server.ssh]
+[password-server]
 host = "password.example.com"
 port = 2222
 user = "alice"
 
-[[connections.password-server.proxies]]
 protocol = "socks5"
 local = "[::1]:7891"
 remote_port = 17891
+
+# Multiple mappings can stay in the same connection table as an inline array.
+# Use this instead of protocol/local/remote_port directly on the connection:
+# proxies = [
+#   { protocol = "http", remote_port = 17890 },
+#   { protocol = "socks5", local = "127.0.0.1:7891", remote_port = 17891 },
+# ]

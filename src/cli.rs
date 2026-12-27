@@ -14,7 +14,7 @@ use clap::{ArgAction, ArgGroup, Parser};
     name = "ap",
     version,
     disable_version_flag = true,
-    about = "Share a local proxy with an SSH-reachable host",
+    about,
     long_about = None,
     disable_help_subcommand = true,
     group(

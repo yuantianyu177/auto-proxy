@@ -10,5 +10,4 @@ pub mod process_security;
 pub mod secrets;
 pub mod ssh;
 pub mod supervisor;
-
-pub const APP_NAME: &str = "ap";
+mod timeouts;

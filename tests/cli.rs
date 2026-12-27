@@ -1,105 +1,13 @@
-use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-
-use tempfile::TempDir;
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-struct CliSandbox {
-    _temporary: TempDir,
-    config_home: PathBuf,
-    state_home: PathBuf,
-    runtime_dir: PathBuf,
-}
-
-impl CliSandbox {
-    fn new() -> Self {
-        let temporary = tempfile::tempdir().expect("create isolated CLI test directory");
-        let config_home = temporary.path().join("config");
-        let state_home = temporary.path().join("state");
-        let runtime_dir = temporary.path().join("runtime");
-
-        fs::create_dir_all(config_home.join("ap")).expect("create XDG config directory");
-        fs::create_dir_all(&state_home).expect("create XDG state directory");
-        fs::create_dir_all(&runtime_dir).expect("create XDG runtime directory");
-        #[cfg(unix)]
-        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
-            .expect("make XDG runtime directory private");
-
-        let config_file = config_home.join("ap/config.toml");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(config_file).expect("create isolated config");
-        file.write_all(b"version = 2\n\n[connections]\n")
-            .expect("write isolated config");
-
-        Self {
-            _temporary: temporary,
-            config_home,
-            state_home,
-            runtime_dir,
-        }
-    }
-
-    fn run<I, S>(&self, arguments: I) -> Output
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        Command::new(env!("CARGO_BIN_EXE_ap"))
-            .args(arguments)
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("XDG_STATE_HOME", &self.state_home)
-            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
-            .env("RUST_LOG", "off")
-            .env_remove("AP_CONFIG_DIR")
-            .env_remove("SSH_ASKPASS")
-            .env_remove("SSH_ASKPASS_REQUIRE")
-            .env_remove("AP_ASKPASS_MODE")
-            .env_remove("AP_ASKPASS_SOCKET")
-            .env_remove("AP_ASKPASS_NONCE")
-            .env_remove("AP_SSH_WATCHDOG_MODE")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run ap test binary")
-    }
-
-    fn success<I, S>(&self, arguments: I) -> String
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let output = self.run(arguments);
-        assert!(
-            output.status.success(),
-            "command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.stderr.is_empty(), "successful command wrote stderr");
-        let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
-        assert!(stdout.is_ascii(), "terminal output must be English ASCII");
-        stdout
-    }
-
-    fn failure<I, S>(&self, arguments: I) -> String
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let output = self.run(arguments);
-        assert!(!output.status.success(), "command unexpectedly succeeded");
-        assert!(output.stdout.is_empty(), "failed command wrote stdout");
-        let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
-        assert!(stderr.is_ascii(), "terminal output must be English ASCII");
-        stderr
-    }
-}
+#[path = "common/cli.rs"]
+mod cli_fixture;
+use cli_fixture::CliSandbox;
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, process::Stdio, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    time::timeout,
+};
 
 #[test]
 fn help_describes_only_the_flat_cli_in_english() {
@@ -107,6 +15,7 @@ fn help_describes_only_the_flat_cli_in_english() {
     for flag in ["-h", "--help"] {
         let help = cli.success([flag]);
         for expected in [
+            env!("CARGO_PKG_DESCRIPTION"),
             "Usage: ap [OPTIONS] [CONNECTION]",
             "-f, --foreground",
             "-d, --doctor",
@@ -121,6 +30,33 @@ fn help_describes_only_the_flat_cli_in_english() {
         assert!(!help.contains("Commands:"));
         assert!(!help.contains("internal-supervisor"));
         assert!(!help.contains("--password"));
+    }
+}
+
+#[test]
+fn invalid_config_stops_startup_before_a_supervisor_is_created() {
+    let cli = CliSandbox::new();
+    cli.write_config("version = 0\n");
+    assert!(
+        cli.failure(["dev"])
+            .contains("AP_CONFIG_VERSION_UNSUPPORTED")
+    );
+    assert_eq!(cli.success(["-l"]), "No active connections.\n");
+}
+
+#[test]
+fn malformed_configuration_does_not_print_secret_values() {
+    let cli = CliSandbox::new();
+    for config in [
+        "version = 2\n[dev]\npassword = \"private-value",
+        "version = 2\n[connections.dev.ssh]\npassword = \"private-value\"\n",
+        "version = \"private-value\"\n",
+    ] {
+        cli.write_config(config);
+        let error = cli.failure(["dev"]);
+        assert!(error.contains("AP_CONFIG_PARSE_FAILED"));
+        assert!(error.contains("line ") && error.contains("column "));
+        assert!(!error.contains("private-value"));
     }
 }
 
@@ -233,4 +169,105 @@ fn list_and_close_all_are_quiet_when_nothing_is_running() {
     let cli = CliSandbox::new();
     assert_eq!(cli.success(["-l"]), "No active connections.\n");
     assert_eq!(cli.success(["-c"]), "No active connections.\n");
+}
+
+// Keep OpenSSH waiting for the server banner. Accepting the TCP connection
+// confirms that the supervisor owns its socket and has started the master.
+async fn pending_handshake(cli: &CliSandbox) -> (Child, TcpStream) {
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let identity = cli.paths.config_dir.join("fixture-key");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&identity)
+        .unwrap();
+    let envelope = serde_json::json!({
+        "snapshot": {
+            "name": "dev",
+            "ssh": {
+                "host": "127.0.0.1",
+                "port": server.local_addr().unwrap().port(),
+                "user": "fixture",
+                "connect_timeout_seconds": 15,
+                "auth": {"method": "key", "identity_file": identity}
+            },
+            "proxies": [{"protocol": "mixed", "remote_port": 17166}]
+        }
+    });
+    let mut supervisor = Command::from(cli.command(["dev", "--internal-supervisor"]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = supervisor.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{envelope}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let (connection, _) = timeout(Duration::from_secs(8), server.accept())
+        .await
+        .expect("OpenSSH did not reach the test listener")
+        .unwrap();
+    (supervisor, connection)
+}
+
+async fn assert_start_failed(cli: &CliSandbox, supervisor: Child, code: &str) {
+    let output = timeout(Duration::from_secs(8), supervisor.wait_with_output())
+        .await
+        .expect("supervisor did not exit")
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["error"]["code"], code);
+    assert_eq!(cli.success(["-l"]), "No active connections.\n");
+    for dir in [&cli.paths.runtime_dir, &cli.paths.control_dir] {
+        assert!(dir.read_dir().unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "sock")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn repeated_start_during_a_failed_handshake_never_prints_exports() {
+    let cli = CliSandbox::new();
+    let (supervisor, connection) = pending_handshake(&cli).await;
+    let mut second = Command::from(cli.command(["dev"]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), second.wait())
+            .await
+            .is_err()
+    );
+    let listing = cli.success(["-l"]);
+    assert!(listing.contains("connecting"));
+    assert!(!listing.contains("export "));
+    drop(connection);
+    let output = timeout(Duration::from_secs(8), second.wait_with_output())
+        .await
+        .expect("second invocation kept waiting after a failed handshake")
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+    assert_start_failed(&cli, supervisor, "AP_SSH_EXITED").await;
+}
+
+#[tokio::test]
+async fn close_cancels_an_incomplete_handshake_and_releases_the_socket() {
+    let cli = CliSandbox::new();
+    let (supervisor, _connection) = pending_handshake(&cli).await;
+    assert_eq!(cli.success(["dev", "-c"]), "Closed: dev\n");
+    assert_start_failed(&cli, supervisor, "AP_CONNECTION_CANCELLED").await;
 }

@@ -5,8 +5,13 @@ on:
     branches:
       - main
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
+      macos_intel:
+        description: Use an Intel macOS 26 runner if Apple Silicon capacity is limited
+        default: false
+        type: boolean
       run_throughput:
         description: Record gateway throughput against raw OpenSSH
         required: false
@@ -19,6 +24,9 @@ on:
         type: boolean
   workflow_call:
     inputs:
+      macos_intel:
+        default: false
+        type: boolean
       run_throughput:
         required: false
         default: false
@@ -32,7 +40,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Separate manual checks of different commits, including calls from Release.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.number || github.ref }}${{ inputs.macos_intel && '-intel' || '' }}
   cancel-in-progress: true
 
 defaults:
@@ -53,8 +62,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Validate mise configuration and tool versions
+        run: |
+          mise fmt --check
+          mise tasks validate
+          mise lock --check
       - name: Check Rust formatting
-        run: cargo fmt --all --check
+        run: mise run fmt:check
       - name: Check shell syntax
         run: |
           for script in scripts/*.sh scripts/ci/*.sh; do
@@ -79,7 +94,7 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-15
+          - ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -87,19 +102,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: ci-${{ runner.os }}-${{ runner.arch }}-
+          cache-scope: ci
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: mise run lint
+      - name: Build and check the CLI
+        run: |
+          mise run build
+          target/debug/ap --version
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features
+        run: mise run test
 
   msrv:
     name: Minimum supported Rust 1.88 (${{ matrix.os }})
@@ -108,7 +121,7 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-15
+          - ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-26' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -116,19 +129,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.88
-        run: rustup toolchain install 1.88.0 --profile minimal
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: msrv-${{ runner.os }}-${{ runner.arch }}-1.88.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: msrv-${{ runner.os }}-${{ runner.arch }}-1.88.0-
+          cache-scope: msrv
+          install-task-tools: "true"
       - name: Check all targets and features
-        run: cargo +1.88.0 check --locked --all-targets --all-features
+        run: mise run msrv
 
   isolated-sshd:
     name: Isolated sshd integration
@@ -173,15 +179,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup-rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: isolated-sshd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: isolated-sshd-${{ runner.os }}-${{ runner.arch }}-
+          cache-scope: isolated-sshd
       - name: Install isolated sshd prerequisites
         run: |
           sudo apt-get -o Acquire::Retries=3 update
@@ -189,12 +189,12 @@ jobs:
             openssh-server iproute2 iptables openssl
       - name: Set up isolated sshd fixture
         run: bash scripts/ci/setup-isolated-sshd.sh
-      - name: Test reverse-forward protocols and reconnection
+      - name: Test protocols, CLI lifecycle and reconnection
         run: timeout --signal=TERM --kill-after=30s 8m cargo test --locked --test direct_ssh_dev -- --ignored --nocapture
       - name: Test sshd policy failures and cleanup
         run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test sshd_policy_ci -- --ignored --nocapture
       - name: Test password-only OpenSSH AskPass
-        run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test openssh_password_linux -- --nocapture
+        run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test openssh_password_linux -- --ignored --nocapture
       - name: Measure reverse-tunnel gateway throughput
         if: env.AP_RUN_THROUGHPUT_TEST == '1'
         run: timeout --signal=TERM --kill-after=30s 10m cargo test --locked --release --test throughput_ci -- --ignored --nocapture

@@ -1,37 +1,13 @@
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{ApError, Result};
 
 const PROXY_USERNAME: &str = "ap";
 const PROXY_PASSWORD_BYTES: usize = 32;
-const MAX_SSH_PASSWORD_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct SecretString(String);
-
-impl SecretString {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn expose_secret(&self) -> &str {
-        &self.0
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl fmt::Debug for SecretString {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SecretString([REDACTED])")
-    }
-}
+pub(crate) const MAX_SSH_PASSWORD_BYTES: usize = 64 * 1024;
 
 /// An SSH password owned only by one authentication attempt.
 ///
@@ -39,19 +15,19 @@ impl fmt::Debug for SecretString {
 /// IPC, or included in process arguments or environment variables. Password
 /// connections consume and clear it after the initial OpenSSH authentication;
 /// a later connection attempt must ask the user again.
-pub struct SshPassword(SecretString);
+pub struct SshPassword(Zeroizing<String>);
 
 impl SshPassword {
     pub fn new(value: String) -> Result<Self> {
-        let value = SecretString::new(value);
-        if value.expose_secret().len() > MAX_SSH_PASSWORD_BYTES {
+        let value = Zeroizing::new(value);
+        if value.as_str().len() > MAX_SSH_PASSWORD_BYTES {
             return Err(ApError::coded(
                 "AP_PASSWORD_INVALID",
                 format!("SSH password exceeds {MAX_SSH_PASSWORD_BYTES} bytes"),
             ));
         }
         if value
-            .expose_secret()
+            .as_str()
             .bytes()
             .any(|byte| matches!(byte, b'\r' | b'\n'))
         {
@@ -64,7 +40,7 @@ impl SshPassword {
     }
 
     pub(crate) fn expose_secret(&self) -> &str {
-        self.0.expose_secret()
+        self.0.as_str()
     }
 
     pub(crate) fn copy(&self) -> Zeroizing<String> {
@@ -81,7 +57,7 @@ impl fmt::Debug for SshPassword {
 #[derive(Clone)]
 pub struct ProxyCredential {
     username: String,
-    password: SecretString,
+    password: Zeroizing<String>,
 }
 
 impl ProxyCredential {
@@ -93,7 +69,7 @@ impl ProxyCredential {
         random.zeroize();
         Ok(Self {
             username: PROXY_USERNAME.to_owned(),
-            password: SecretString::new(password),
+            password: Zeroizing::new(password),
         })
     }
 
@@ -101,7 +77,7 @@ impl ProxyCredential {
     pub fn from_parts(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: SecretString::new(password),
+            password: Zeroizing::new(password.into()),
         }
     }
 
@@ -110,13 +86,7 @@ impl ProxyCredential {
     }
 
     pub fn password(&self) -> &str {
-        self.password.expose_secret()
-    }
-
-    pub fn verify(&self, username: &[u8], password: &[u8]) -> bool {
-        let username_matches: bool = self.username.as_bytes().ct_eq(username).into();
-        let password_matches: bool = self.password().as_bytes().ct_eq(password).into();
-        username_matches & password_matches
+        self.password.as_str()
     }
 }
 
@@ -152,14 +122,6 @@ mod tests {
     fn debug_output_never_contains_the_password() {
         let credential = ProxyCredential::from_parts("ap", "top-secret");
         assert!(!format!("{credential:?}").contains("top-secret"));
-    }
-
-    #[test]
-    fn credential_verification_is_exact() {
-        let credential = ProxyCredential::from_parts("ap", "secret");
-        assert!(credential.verify(b"ap", b"secret"));
-        assert!(!credential.verify(b"ap", b"secre"));
-        assert!(!credential.verify(b"other", b"secret"));
     }
 
     #[test]
