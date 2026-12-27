@@ -33,6 +33,30 @@ pub(super) const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const IPC_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const MAX_IPC_CLIENTS: usize = 64;
 
+// A supervisor started before the upgrade keeps the 0.1 wire format until
+// shutdown. Retain only the count, never its per-port traffic statistics.
+pub(super) fn deserialize_proxy_count<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error> {
+    #[derive(Deserialize)]
+    struct LegacyProxy {
+        #[serde(rename = "remote_port")]
+        _remote_port: u16,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ProxyCount {
+        Count(usize),
+        Legacy(Vec<LegacyProxy>),
+    }
+
+    match ProxyCount::deserialize(deserializer)? {
+        ProxyCount::Count(count) => Ok(count),
+        ProxyCount::Legacy(proxies) => Ok(proxies.len()),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum SupervisorRequest {

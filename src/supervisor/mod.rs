@@ -59,6 +59,7 @@ pub struct ConnectionDescription {
     pub ssh_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(alias = "proxies", deserialize_with = "ipc::deserialize_proxy_count")]
     pub proxy_count: usize,
 }
 

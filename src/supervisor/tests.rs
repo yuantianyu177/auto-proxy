@@ -216,6 +216,71 @@ async fn private_ipc_reuses_the_same_environment() {
 }
 
 #[tokio::test]
+async fn upgraded_client_can_list_reuse_and_close_a_v01_supervisor() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let listener = binding.take_listener();
+    let instance_id = Uuid::new_v4();
+    let server = async move {
+        let description = serde_json::json!({
+            "name": "dev", "instance_id": instance_id, "phase": "connected", "ssh_pid": 123,
+            "proxies": [{
+                "remote_port": 17890, "active_connections": 1, "total_connections": 7,
+                "bytes_to_upstream": 16, "bytes_to_client": 24,
+                "authentication_failures": 0, "upstream_errors": 0
+            }]
+        });
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+            let reply = match request {
+                SupervisorRequest::Describe { .. } => serde_json::json!({
+                    "result": "description", "description": description
+                }),
+                SupervisorRequest::Environment { .. } => serde_json::json!({
+                    "result": "environment", "description": description,
+                    "environment": shared("fixture").environment
+                }),
+                SupervisorRequest::Close {
+                    expected_instance_id,
+                    ..
+                } => {
+                    assert_eq!(expected_instance_id, instance_id);
+                    let reply = SupervisorReply::Closing {
+                        name: "dev".into(),
+                        instance_id,
+                    };
+                    write_json_frame(&mut stream, &reply).await.unwrap();
+                    break;
+                }
+            };
+            write_json_frame(&mut stream, &reply).await.unwrap();
+        }
+        drop(binding);
+    };
+    let client = async {
+        let active = list_active(&paths).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].proxy_count, 1);
+        assert_eq!(active[0].instance_id, instance_id);
+        let current = serde_json::to_value(&active[0]).unwrap();
+        assert_eq!(current["proxy_count"], 1);
+        assert!(current.get("proxies").is_none());
+        let existing = environment_one("dev", &paths).await.unwrap().unwrap();
+        assert_eq!(existing.description, active[0]);
+        assert_eq!(existing.environment.len(), 1);
+        assert!(close_one("dev", &paths).await.unwrap());
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .expect("old supervisor did not shut down");
+}
+
+#[tokio::test]
 async fn close_request_cancels_the_supervisor() {
     let temp = short_temp();
     let paths = paths(&temp);
