@@ -299,6 +299,87 @@ async fn close_waits_through_a_dropped_probe_without_closing_the_replacement() {
 }
 
 #[tokio::test]
+async fn closing_is_idempotent_when_a_concurrent_shutdown_drops_the_first_request() {
+    for (already_described, all) in [(false, false), (true, false), (false, true)] {
+        let temp = short_temp();
+        let paths = paths(&temp);
+        paths.ensure_runtime().unwrap();
+        let mut binding = bind_supervisor(&paths, "dev").unwrap();
+        let listener = binding.take_listener();
+        let original = shared("original").describe().await;
+        let shutdown = async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+            assert!(matches!(
+                (already_described, request),
+                (false, SupervisorRequest::Describe { .. })
+                    | (true, SupervisorRequest::Close { .. })
+            ));
+            drop(stream);
+            drop(listener);
+            sleep(Duration::from_millis(75)).await;
+            drop(binding);
+        };
+        let close = async {
+            let closed = if all {
+                close_all(&paths).await.map(|count| count > 0)
+            } else if already_described {
+                close_instance(&original, &paths).await
+            } else {
+                close_one("dev", &paths).await
+            };
+            assert!(!closed.unwrap());
+            assert!(!supervisor_socket_path(&paths, "dev").exists());
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(shutdown, close)
+        })
+        .await
+        .expect("close did not wait for the interrupted shutdown");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_close_acknowledgement_only_allows_read_only_probes() {
+    for replaced in [false, true] {
+        let temp = short_temp();
+        let paths = paths(&temp);
+        paths.ensure_runtime().unwrap();
+        let mut binding = bind_supervisor(&paths, "dev").unwrap();
+        let listener = binding.take_listener();
+        let original = shared("original").describe().await;
+        let current = if replaced {
+            shared("replacement").describe().await
+        } else {
+            original.clone()
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+            assert!(matches!(request, SupervisorRequest::Close { .. }));
+            drop(stream);
+            let (mut probe, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut probe, REQUEST_LIMIT).await.unwrap();
+            assert!(matches!(request, SupervisorRequest::Describe { .. }));
+            let reply = SupervisorReply::Description {
+                description: current,
+            };
+            write_json_frame(&mut probe, &reply).await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(close_instance(&original, &paths), server)
+        })
+        .await
+        .expect("client did not check which supervisor survived");
+        if replaced {
+            assert!(!result.unwrap());
+        } else {
+            assert!(matches!(result, Err(ApError::Io(_))));
+        }
+    }
+}
+
+#[tokio::test]
 async fn binding_reclaims_only_an_owned_stale_socket() {
     let temp = short_temp();
     let paths = paths(&temp);

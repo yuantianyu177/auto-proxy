@@ -22,7 +22,7 @@ This project follows Semantic Versioning.
 - Separate gateway protocols, platform-specific AskPass checks, OpenSSH setup, watchdogs and supervisor lifecycle management into focused modules. Diagnostics and supervisors use the same SSH forwarding options.
 - Bound supervisor IPC concurrency and request lifetime, cancel pending requests on shutdown, and apply one timeout to the complete background startup handshake.
 - Handle concurrent runtime-directory creation and reject FIFO configuration/key paths without blocking.
-- Wait for the closing supervisor to release its socket even when a status probe is interrupted during shutdown.
+- Handle simultaneous close requests for individual connections and groups. Check for socket release after an interrupted request without repeating the close against a replacement instance.
 - GitHub Releases now publish only the four target archives and `SHA256SUMS`, with the version changelog rendered directly in the Release notes.
 
 ## [0.1.0] - 2026-07-28

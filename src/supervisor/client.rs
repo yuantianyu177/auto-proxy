@@ -22,17 +22,31 @@ use tokio::{
 };
 
 pub async fn describe_one(name: &str, paths: &AppPaths) -> Result<Option<ConnectionDescription>> {
-    match send_request(
-        name,
-        paths,
-        SupervisorRequest::Describe {
-            expected_name: Some(name.to_owned()),
-        },
-    )
-    .await?
-    {
+    describe_active(&supervisor_socket_path(paths, name), Some(name)).await
+}
+
+async fn describe_active(
+    socket: &Path,
+    name: Option<&str>,
+) -> Result<Option<ConnectionDescription>> {
+    match probe(socket, name).await {
+        Err(error) if peer_disconnected(&error) => {
+            wait_for_release(socket, None, Some(error)).await?;
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+async fn probe(socket: &Path, name: Option<&str>) -> Result<Option<ConnectionDescription>> {
+    let request = SupervisorRequest::Describe {
+        expected_name: name.map(str::to_owned),
+    };
+    match send_request_to_path(socket, request).await? {
         None => Ok(None),
-        Some(SupervisorReply::Description { description }) if description.name == name => {
+        Some(SupervisorReply::Description { description })
+            if name.is_none_or(|expected| expected == description.name) =>
+        {
             Ok(Some(description))
         }
         Some(SupervisorReply::Description { .. }) => Err(connection_identity_mismatch()),
@@ -61,28 +75,8 @@ pub async fn list_active(paths: &AppPaths) -> Result<Vec<ConnectionDescription>>
             Err(ApError::Io(error)) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         }
-        match send_request_to_path(
-            &path,
-            SupervisorRequest::Describe {
-                expected_name: None,
-            },
-        )
-        .await?
-        {
-            None => {}
-            Some(SupervisorReply::Description { description }) => {
-                descriptions.push(description);
-            }
-            Some(SupervisorReply::Error { error }) => return Err(error.into_error()),
-            Some(_) => {
-                return Err(ApError::coded(
-                    "AP_SUPERVISOR_PROTOCOL",
-                    format!(
-                        "Supervisor socket returned an unexpected response: {}",
-                        path.display()
-                    ),
-                ));
-            }
+        if let Some(description) = describe_active(&path, None).await? {
+            descriptions.push(description);
         }
     }
     descriptions.sort_by(|left, right| left.name.cmp(&right.name));
@@ -100,6 +94,10 @@ pub async fn close_one(name: &str, paths: &AppPaths) -> Result<bool> {
 /// Close exactly the supervisor generation represented by `description`.
 /// A replacement with the same connection name is never closed accidentally.
 pub async fn close_instance(description: &ConnectionDescription, paths: &AppPaths) -> Result<bool> {
+    if description.phase == ConnectionPhase::Closing {
+        wait_until_inactive(description, paths).await?;
+        return Ok(false);
+    }
     let name = &description.name;
     let instance_id = description.instance_id;
     let socket = supervisor_socket_path(paths, name);
@@ -110,19 +108,24 @@ pub async fn close_instance(description: &ConnectionDescription, paths: &AppPath
             expected_instance_id: instance_id,
         },
     )
-    .await?;
+    .await;
     match reply {
-        None => Ok(false),
-        Some(SupervisorReply::Closing {
+        Err(error) if peer_disconnected(&error) => {
+            wait_for_release(&socket, Some(description), Some(error)).await?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+        Ok(None) => Ok(false),
+        Ok(Some(SupervisorReply::Closing {
             name: closed_name,
             instance_id: closed_instance_id,
-        }) if closed_name == *name && closed_instance_id == instance_id => {
+        })) if closed_name == *name && closed_instance_id == instance_id => {
             wait_until_inactive(description, paths).await?;
             Ok(true)
         }
-        Some(SupervisorReply::Closing { .. }) => Err(connection_identity_mismatch()),
-        Some(SupervisorReply::Error { error }) => Err(error.into_error()),
-        Some(_) => Err(ApError::coded(
+        Ok(Some(SupervisorReply::Closing { .. })) => Err(connection_identity_mismatch()),
+        Ok(Some(SupervisorReply::Error { error })) => Err(error.into_error()),
+        Ok(Some(_)) => Err(ApError::coded(
             "AP_SUPERVISOR_PROTOCOL",
             "Supervisor returned an unexpected response",
         )),
@@ -135,27 +138,43 @@ pub async fn wait_until_inactive(
     description: &ConnectionDescription,
     paths: &AppPaths,
 ) -> Result<()> {
-    let name = &description.name;
-    let instance_id = description.instance_id;
-    let socket = supervisor_socket_path(paths, name);
+    let socket = supervisor_socket_path(paths, &description.name);
+    wait_for_release(&socket, Some(description), None).await
+}
+
+fn peer_disconnected(error: &ApError) -> bool {
+    matches!(error, ApError::Io(error) if matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected | ErrorKind::UnexpectedEof
+    ))
+}
+
+// A concurrent close can interrupt the initial Describe or the Close acknowledgement.
+// Only probe after a disconnect. Never resend Close to a possible replacement.
+async fn wait_for_release(
+    socket: &Path,
+    expected: Option<&ConnectionDescription>,
+    interrupted: Option<ApError>,
+) -> Result<()> {
+    let name = expected.map(|description| description.name.as_str());
     timeout(ConnectionTimeouts::CLOSE, async {
         loop {
-            // The listener stops accepting requests before the supervisor
-            // releases its socket. Shutdown can interrupt a Describe that
-            // raced with cancellation. Only retry these probes, never Close.
-            match describe_one(name, paths).await {
-                Ok(Some(current)) if current.instance_id != instance_id => break Ok(()),
+            match probe(socket, name).await {
+                Ok(Some(current))
+                    if expected.is_some_and(|old| current.instance_id != old.instance_id) =>
+                {
+                    break Ok(());
+                }
+                Ok(Some(current)) if current.phase != ConnectionPhase::Closing => {
+                    // A dropped request against a healthy supervisor is a real failure.
+                    if let Some(error) = interrupted {
+                        break Err(error);
+                    }
+                }
                 Ok(None) if !socket.try_exists()? => break Ok(()),
                 Ok(_) => {}
-                Err(ApError::Io(error))
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::NotConnected
-                            | ErrorKind::UnexpectedEof
-                    ) => {}
+                Err(error) if peer_disconnected(&error) => {}
                 Err(ApError::Supervisor(SupervisorError::IpcTimeout(_))) => {}
                 Err(error) => break Err(error),
             }
@@ -166,7 +185,10 @@ pub async fn wait_until_inactive(
     .map_err(|_| {
         ApError::coded(
             "AP_CONNECTION_CLOSE_TIMEOUT",
-            format!("Timed out closing connection {name:?}"),
+            name.map_or_else(
+                || format!("Timed out waiting for socket {} to close", socket.display()),
+                |name| format!("Timed out closing connection {name:?}"),
+            ),
         )
     })??;
     Ok(())
