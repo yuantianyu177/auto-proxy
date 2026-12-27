@@ -30,6 +30,7 @@ async fn describe_active(
     name: Option<&str>,
 ) -> Result<Option<ConnectionDescription>> {
     match probe(socket, name).await {
+        Err(error) if timed_out_after_release(socket, &error) => Ok(None),
         Err(error) if peer_disconnected(&error) => {
             wait_for_release(socket, None, Some(error)).await?;
             Ok(None)
@@ -110,6 +111,7 @@ pub async fn close_instance(description: &ConnectionDescription, paths: &AppPath
     )
     .await;
     match reply {
+        Err(error) if timed_out_after_release(&socket, &error) => Ok(false),
         Err(error) if peer_disconnected(&error) => {
             wait_for_release(&socket, Some(description), Some(error)).await?;
             Ok(false)
@@ -140,6 +142,13 @@ pub async fn wait_until_inactive(
 ) -> Result<()> {
     let socket = supervisor_socket_path(paths, &description.name);
     wait_for_release(&socket, Some(description), None).await
+}
+
+// Another client may finish shutdown while our pending stream still awaits
+// a reply. A timeout alone does not prove that the supervisor has stopped.
+fn timed_out_after_release(socket: &Path, error: &ApError) -> bool {
+    matches!(error, ApError::Supervisor(SupervisorError::IpcTimeout(_)))
+        && fs::symlink_metadata(socket).is_err_and(|err| err.kind() == ErrorKind::NotFound)
 }
 
 fn peer_disconnected(error: &ApError) -> bool {

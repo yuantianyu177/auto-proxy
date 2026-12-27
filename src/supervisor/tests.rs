@@ -405,6 +405,52 @@ async fn closing_is_idempotent_when_a_concurrent_shutdown_drops_the_first_reques
 }
 
 #[tokio::test]
+async fn timed_out_close_or_probe_requires_evidence_of_socket_release() {
+    async fn check(probe_first: bool, released: bool) {
+        let temp = short_temp();
+        let paths = paths(&temp);
+        paths.ensure_runtime().unwrap();
+        let mut binding = bind_supervisor(&paths, "dev").unwrap();
+        let listener = binding.take_listener();
+        let original = shared("original").describe().await;
+        let client = async {
+            if probe_first {
+                close_one("dev", &paths).await
+            } else {
+                close_instance(&original, &paths).await
+            }
+        };
+        let server = async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+            assert!(matches!(
+                (probe_first, request),
+                (true, SupervisorRequest::Describe { .. })
+                    | (false, SupervisorRequest::Close { .. })
+            ));
+            // The accepted stream can outlive the socket path during shutdown.
+            if released {
+                drop(listener);
+                drop(binding);
+            }
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(client, server);
+        if released {
+            assert!(!result.unwrap());
+        } else {
+            assert_eq!(result.unwrap_err().code(), "AP_SUPERVISOR_IPC_TIMEOUT");
+        }
+    }
+
+    timeout(IPC_TIMEOUT + Duration::from_secs(2), async {
+        tokio::join!(check(true, true), check(false, true), check(false, false))
+    })
+    .await
+    .expect("a stalled supervisor must keep the original IPC time limit");
+}
+
+#[tokio::test]
 async fn a_dropped_close_acknowledgement_only_allows_read_only_probes() {
     for replaced in [false, true] {
         let temp = short_temp();
