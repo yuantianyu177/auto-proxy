@@ -15,7 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # A newer dry run on a branch must not displace an older pending commit.
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: false
 
 defaults:
