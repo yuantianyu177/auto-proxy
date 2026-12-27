@@ -80,6 +80,8 @@ export all_proxy='socks5h://ap:<generated-secret>@127.0.0.1:17890'
 
 Remote applications must use these proxy settings. `ap` does not change the remote environment, files, or system routing. Keep the local process running while using the tunnel.
 
+A repeated start waits for the same connection to reach `connected` before printing exports. This includes automatic reconnection. The wait is bounded at 320 seconds even if the original configuration is gone. If the instance fails, stops or is replaced while waiting, the command fails without printing credentials. Use `ap -l` for immediate status or `ap <name> -c` to cancel a pending start.
+
 Active connections keep their configuration snapshot and credentials. Edits take effect on the next explicit start or restart. Key connections reconnect automatically after network loss with the same snapshot and credentials. Password connections end on disconnection; start them again to enter the password again.
 
 Diagnostics check configured upstream proxies, host keys, SSH authentication, forwarding policy, and remote port availability. They do not probe Internet reachability. Host keys live in `${XDG_STATE_HOME:-$HOME/.local/state}/ap/known_hosts`; runtime sockets use `XDG_RUNTIME_DIR` or a private temporary directory.

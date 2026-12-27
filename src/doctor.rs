@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::AppPaths;
 use crate::error::{ApError, Result};
-use crate::gateway::{shutdown_gateways, start_mapping_gateway};
+use crate::gateway::GatewayGroup;
 use crate::model::{ProxyMapping, ProxyProtocol, ResolvedConnection, is_supported_loopback};
 use crate::secrets::{ProxyCredential, SshPassword};
 use crate::ssh::{
@@ -256,29 +256,23 @@ async fn check_remote_forward(
     paths.ensure_known_hosts()?;
     let credential = ProxyCredential::generate()?;
     let cancel = CancellationToken::new();
-    let mut gateways = Vec::with_capacity(connection.proxies.len());
-    for mapping in &connection.proxies {
-        match start_mapping_gateway(mapping, &credential, cancel.clone()).await {
-            Ok(gateway) => gateways.push(gateway),
-            Err(error) => {
-                shutdown_gateways(gateways).await;
-                return Err(error.into());
-            }
-        }
-    }
-    let result = async {
-        let options = SshOptions::for_connection(
-            connection,
-            password,
-            paths.known_hosts_file.clone(),
-            paths.doctor_control_socket(),
-            &gateways,
-        )?;
-        SshMaster::start(options).await?.shutdown().await
-    }
-    .await;
-    cancel.cancel();
-    shutdown_gateways(gateways).await;
+    let mut gateways = GatewayGroup::start(&connection.proxies, &credential, &cancel).await?;
+    let forwards = gateways.forwards().to_vec();
+    let result = tokio::select! {
+        biased;
+        error = gateways.listener_failure() => Err(error),
+        result = async {
+            let options = SshOptions::for_connection(
+                connection,
+                password,
+                paths.known_hosts_file.clone(),
+                paths.doctor_control_socket(),
+                &forwards,
+            )?;
+            SshMaster::start(options).await?.shutdown().await
+        } => result,
+    };
+    gateways.shutdown().await;
     result
 }
 

@@ -2,14 +2,15 @@
 use crate::{
     askpass::PasswordProvider,
     error::{ApError, Result},
-    gateway::RunningGateway,
+    model::RemoteForward,
     model::{MIN_REMOTE_PORT, ResolvedConnection, ResolvedSshAuth, is_supported_loopback},
     secrets::SshPassword,
+    timeouts::ConnectionTimeouts,
 };
 use std::{
     ffi::OsString,
     fmt, fs,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -98,12 +99,6 @@ pub(super) fn validate_ssh_executable(path: &Path) -> Result<PathBuf> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteForward {
-    pub remote_port: u16,
-    pub local_gateway: SocketAddr,
-}
-
 /// An explicit SSH destination. OpenSSH is always invoked with
 /// `-F /dev/null`, so `host` is a destination and never an SSH config alias.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +119,7 @@ pub(super) fn connection_target(
         user: connection.ssh.user.clone(),
         port: connection.ssh.port,
         known_hosts,
-        connect_timeout: Duration::from_secs(connection.ssh.connect_timeout_seconds),
+        connect_timeout: ConnectionTimeouts::new(connection.ssh.connect_timeout_seconds).connect,
     }
 }
 
@@ -223,33 +218,26 @@ pub struct SshOptions {
 }
 
 impl SshOptions {
-    /// Both diagnostics and the supervisor start one gateway per mapping in
-    /// configuration order. Never silently omit a forward if the lists differ.
+    /// Configured connections share one startup budget in doctor and the supervisor.
     pub(crate) fn for_connection(
         connection: &ResolvedConnection,
         password: Option<SshPassword>,
         known_hosts: PathBuf,
         control_socket: PathBuf,
-        gateways: &[RunningGateway],
+        forwards: &[RemoteForward],
     ) -> Result<Self> {
-        if connection.proxies.len() != gateways.len() {
+        if connection.proxies.len() != forwards.len() {
             return Err(ApError::coded(
                 "AP_GATEWAY_START_FAILED",
                 "Each proxy mapping requires one local gateway",
             ));
         }
-        let forwards = connection
-            .proxies
-            .iter()
-            .zip(gateways)
-            .map(|(mapping, gateway)| RemoteForward {
-                remote_port: mapping.remote_port,
-                local_gateway: gateway.listen_addr,
-            })
-            .collect();
         let target = connection_target(connection, known_hosts);
         let auth = connection_auth(connection, password)?;
-        Self::new(target, control_socket, forwards, auth)
+        let mut options = Self::new(target, control_socket, forwards.to_vec(), auth)?;
+        options.startup_timeout =
+            ConnectionTimeouts::new(connection.ssh.connect_timeout_seconds).startup;
+        Ok(options)
     }
 
     pub fn new(

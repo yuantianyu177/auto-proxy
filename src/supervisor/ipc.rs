@@ -213,9 +213,13 @@ async fn handle_client(mut stream: UnixStream, shared: Arc<SharedSupervisor>) ->
             if expected_name != shared.name {
                 identity_mismatch_reply()
             } else {
+                let StartResult {
+                    description,
+                    environment,
+                } = shared.environment_snapshot().await;
                 SupervisorReply::Environment {
-                    description: shared.describe().await,
-                    environment: shared.environment.clone(),
+                    description,
+                    environment,
                 }
             }
         }

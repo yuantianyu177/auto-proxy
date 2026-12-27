@@ -1,7 +1,7 @@
 use super::client::send_request_to_path;
 use super::ipc::*;
 use super::*;
-use crate::gateway::{shutdown_gateways, start_mapping_gateway};
+use crate::gateway::GatewayGroup;
 use crate::model::{ProxyMapping, ProxyProtocol, ResolvedSshConfig};
 use crate::presentation::environment_blocks;
 use crate::secrets::ProxyCredential;
@@ -13,6 +13,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
 };
+use tokio::{sync::RwLock, time::timeout};
 use zeroize::Zeroizing;
 
 fn paths(temp: &TempDir) -> AppPaths {
@@ -62,11 +63,7 @@ fn shared_named(name: &str, secret: &str) -> Arc<SharedSupervisor> {
     Arc::new(SharedSupervisor {
         name: name.into(),
         instance_id: Uuid::new_v4(),
-        state: RwLock::new(RuntimeState {
-            phase: ConnectionPhase::Connected,
-            ssh_pid: Some(123),
-            error_code: None,
-        }),
+        state: RwLock::new(RuntimeState::Connected(Some(123))),
         proxy_count: 1,
         environment: environment_blocks(&snapshot, &credential),
         cancel: CancellationToken::new(),
@@ -129,30 +126,32 @@ async fn ssh_forwards_require_one_gateway_per_mapping_in_configuration_order() {
         remote_port: 1080,
     });
     let credential = ProxyCredential::generate().unwrap();
-    let mut gateways = Vec::new();
-    for mapping in &connection.proxies {
-        let gateway = start_mapping_gateway(mapping, &credential, CancellationToken::new())
-            .await
-            .unwrap();
-        gateways.push(gateway);
-    }
+    let gateways = GatewayGroup::start(&connection.proxies, &credential, &CancellationToken::new())
+        .await
+        .unwrap();
     let options = |count| {
         SshOptions::for_connection(
             &connection,
             Some(SshPassword::new("unused".into()).unwrap()),
             "/tmp/ap-known-hosts".into(),
             "/tmp/ap-control.sock".into(),
-            &gateways[..count],
+            &gateways.forwards()[..count],
         )
     };
     assert_eq!(options(1).unwrap_err().code(), "AP_GATEWAY_START_FAILED");
     let forwards = options(2).unwrap().forwards;
     assert_eq!(forwards.len(), 2);
     assert_eq!(forwards[0].remote_port, 17890);
-    assert_eq!(forwards[0].local_gateway, gateways[0].listen_addr);
+    assert_eq!(
+        forwards[0].local_gateway,
+        gateways.forwards()[0].local_gateway
+    );
     assert_eq!(forwards[1].remote_port, 1080);
-    assert_eq!(forwards[1].local_gateway, gateways[1].listen_addr);
-    shutdown_gateways(gateways).await;
+    assert_eq!(
+        forwards[1].local_gateway,
+        gateways.forwards()[1].local_gateway
+    );
+    gateways.shutdown().await;
 }
 
 #[test]
@@ -375,7 +374,7 @@ async fn connecting_supervisor_is_listed_and_closeable() {
     let mut binding = bind_supervisor(&paths, "dev").unwrap();
     let listener = binding.take_listener();
     let shared = shared("bootstrap-secret");
-    shared.state.write().await.phase = ConnectionPhase::Connecting;
+    *shared.state.write().await = RuntimeState::Connecting;
     let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
     let cleanup = tokio::spawn(async move {
         server.await.unwrap().unwrap();
@@ -484,4 +483,45 @@ async fn list_propagates_a_supervisor_protocol_error() {
 
     server.await.unwrap();
     let _ = fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn concurrent_start_waits_for_the_same_instance_to_be_ready() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let shared = shared("pending-secret");
+    *shared.state.write().await = RuntimeState::Connecting;
+    let server = tokio::spawn(serve_ipc(binding.take_listener(), Arc::clone(&shared)));
+    assert!(shared.environment_snapshot().await.environment.is_empty());
+    let pending = environment_one("dev", &paths);
+    tokio::pin!(pending);
+    assert!(
+        timeout(Duration::from_millis(150), &mut pending)
+            .await
+            .is_err()
+    );
+    assert!(shared.set_connected(Some(123)).await);
+    let ready = timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.description.instance_id, shared.instance_id);
+    assert!(!ready.environment.is_empty());
+    shared
+        .set_reconnecting(&ApError::coded("AP_SSH_EXITED", "network loss"))
+        .await;
+    assert!(shared.environment_snapshot().await.environment.is_empty());
+    let result = client::wait_for_environment("dev", &paths, Duration::from_millis(30)).await;
+    assert!(matches!(result,Err(error) if error.code()=="AP_SUPERVISOR_START_TIMEOUT"));
+    shared
+        .set_failed(&ApError::coded("AP_SSH_AUTH_FAILED", "denied"))
+        .await;
+    assert!(
+        matches!(environment_one("dev",&paths).await,Err(error) if error.code()=="AP_CONNECTION_FAILED")
+    );
+    shared.cancel.cancel();
+    server.await.unwrap().unwrap();
 }

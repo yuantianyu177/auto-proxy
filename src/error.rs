@@ -10,6 +10,13 @@ pub enum ApError {
 }
 
 impl ApError {
+    pub(crate) fn cancelled() -> Self {
+        Self::coded(
+            "AP_CONNECTION_CANCELLED",
+            "Connection startup was cancelled",
+        )
+    }
+
     pub fn coded(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Coded {
             code: code.into(),

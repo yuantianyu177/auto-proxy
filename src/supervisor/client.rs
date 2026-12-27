@@ -3,7 +3,8 @@ use super::ipc::{
     IPC_TIMEOUT, RESPONSE_LIMIT, SupervisorReply, SupervisorRequest, connection_identity_mismatch,
     is_owned_socket, read_json_frame, supervisor_socket_path, write_json_frame,
 };
-use super::{ConnectionDescription, StartResult};
+use super::{ConnectionDescription, ConnectionPhase, StartResult};
+use crate::timeouts::ConnectionTimeouts;
 use crate::{
     config::AppPaths,
     error::{ApError, Result},
@@ -19,7 +20,6 @@ use tokio::{
     net::UnixStream,
     time::{sleep, timeout},
 };
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn describe_one(name: &str, paths: &AppPaths) -> Result<Option<ConnectionDescription>> {
     match send_request(
@@ -138,7 +138,7 @@ pub async fn wait_until_inactive(
     let name = &description.name;
     let instance_id = description.instance_id;
     let socket = supervisor_socket_path(paths, name);
-    timeout(CLOSE_TIMEOUT, async {
+    timeout(ConnectionTimeouts::CLOSE, async {
         loop {
             // The listener stops accepting requests before the supervisor
             // releases its socket. Shutdown can interrupt a Describe that
@@ -197,6 +197,64 @@ pub async fn close_all(paths: &AppPaths) -> Result<usize> {
 /// This remains available even if an active connection was removed from, or
 /// outlived a malformed, user configuration.
 pub async fn environment_one(name: &str, paths: &AppPaths) -> Result<Option<StartResult>> {
+    wait_for_environment(name, paths, ConnectionTimeouts::MAX_READINESS).await
+}
+
+pub(super) async fn wait_for_environment(
+    name: &str,
+    paths: &AppPaths,
+    budget: Duration,
+) -> Result<Option<StartResult>> {
+    timeout(budget, async {
+        let mut waiting_for = None;
+        loop {
+            let Some(result) = request_environment(name, paths).await? else {
+                if waiting_for.is_some() {
+                    return Err(ApError::coded(
+                        "AP_CONNECTION_FAILED",
+                        format!("Connection {name:?} stopped before becoming ready"),
+                    ));
+                }
+                return Ok(None);
+            };
+            let current = &result.description;
+            if waiting_for.is_some_and(|id| id != current.instance_id) {
+                return Err(connection_identity_mismatch());
+            }
+            match current.phase {
+                ConnectionPhase::Connected => return Ok(Some(result)),
+                ConnectionPhase::Connecting | ConnectionPhase::Reconnecting => {
+                    waiting_for = Some(current.instance_id);
+                    drop(result);
+                    sleep(Duration::from_millis(100)).await;
+                }
+                ConnectionPhase::Failed => {
+                    let code = current.error_code.as_deref().unwrap_or("AP_SSH_FAILED");
+                    return Err(ApError::coded(
+                        "AP_CONNECTION_FAILED",
+                        format!(
+                            "Connection {name:?} failed ({code}); restart it with `ap {name} -r`"
+                        ),
+                    ));
+                }
+                ConnectionPhase::Closing if waiting_for.is_none() => {
+                    wait_until_inactive(current, paths).await?;
+                    return Ok(None);
+                }
+                ConnectionPhase::Closing => return Err(ApError::cancelled()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        ApError::coded(
+            "AP_SUPERVISOR_START_TIMEOUT",
+            format!("Timed out waiting for connection {name:?} to become ready"),
+        )
+    })?
+}
+
+async fn request_environment(name: &str, paths: &AppPaths) -> Result<Option<StartResult>> {
     match send_request(
         name,
         paths,

@@ -8,9 +8,11 @@
 mod client;
 mod ipc;
 mod runtime;
+mod state;
 #[cfg(test)]
 mod tests;
 
+use crate::timeouts::ConnectionTimeouts;
 use crate::{
     config::{AppPaths, validate_resolved_auth},
     error::{ApError, Result},
@@ -29,13 +31,9 @@ use ipc::{
 };
 use runtime::supervise;
 use serde::{Deserialize, Serialize};
+use state::{RuntimeState, SharedSupervisor};
 use std::{os::unix::process::CommandExt as _, process::Stdio, time::Duration};
-use tokio::{
-    io::AsyncWriteExt,
-    process::Command,
-    sync::{RwLock, oneshot},
-    time::{sleep, timeout},
-};
+use tokio::{io::AsyncWriteExt, process::Command, sync::oneshot, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -74,73 +72,6 @@ pub struct StartResult {
     pub environment: Vec<EnvironmentBlock>,
 }
 
-struct RuntimeState {
-    phase: ConnectionPhase,
-    ssh_pid: Option<u32>,
-    error_code: Option<String>,
-}
-
-struct SharedSupervisor {
-    name: String,
-    instance_id: Uuid,
-    state: RwLock<RuntimeState>,
-    proxy_count: usize,
-    environment: Vec<EnvironmentBlock>,
-    cancel: CancellationToken,
-}
-
-impl SharedSupervisor {
-    async fn describe(&self) -> ConnectionDescription {
-        let state = self.state.read().await;
-        ConnectionDescription {
-            name: self.name.clone(),
-            instance_id: self.instance_id,
-            phase: state.phase,
-            ssh_pid: state.ssh_pid,
-            error_code: state.error_code.clone(),
-            proxy_count: self.proxy_count,
-        }
-    }
-
-    async fn set_connected(&self, pid: Option<u32>) -> bool {
-        let mut state = self.state.write().await;
-        if state.phase == ConnectionPhase::Closing || self.cancel.is_cancelled() {
-            return false;
-        }
-        state.phase = ConnectionPhase::Connected;
-        state.ssh_pid = pid;
-        state.error_code = None;
-        true
-    }
-
-    async fn set_reconnecting(&self, error: &ApError) {
-        let mut state = self.state.write().await;
-        if state.phase == ConnectionPhase::Closing {
-            return;
-        }
-        state.phase = ConnectionPhase::Reconnecting;
-        state.ssh_pid = None;
-        state.error_code = Some(error.code().to_owned());
-    }
-
-    async fn set_failed(&self, error: &ApError) -> bool {
-        let mut state = self.state.write().await;
-        if state.phase == ConnectionPhase::Closing || self.cancel.is_cancelled() {
-            return false;
-        }
-        state.phase = ConnectionPhase::Failed;
-        state.ssh_pid = None;
-        state.error_code = Some(error.code().to_owned());
-        true
-    }
-
-    async fn set_closing(&self) {
-        let mut state = self.state.write().await;
-        state.phase = ConnectionPhase::Closing;
-        state.ssh_pid = None;
-    }
-}
-
 /// Start a detached per-connection supervisor, or retrieve the current
 /// environment from an already active supervisor.
 pub async fn start_background(
@@ -148,7 +79,10 @@ pub async fn start_background(
     ssh_password: Option<SshPassword>,
     paths: &AppPaths,
 ) -> Result<StartResult> {
-    if let Some(existing) = environment_one(&snapshot.name, paths).await? {
+    let readiness_timeout = ConnectionTimeouts::new(snapshot.ssh.connect_timeout_seconds).readiness;
+    if let Some(existing) =
+        client::wait_for_environment(&snapshot.name, paths, readiness_timeout).await?
+    {
         return Ok(existing);
     }
 
@@ -157,13 +91,6 @@ pub async fn start_background(
     paths.ensure_runtime()?;
     paths.ensure_known_hosts()?;
 
-    let readiness_timeout = Duration::from_secs(
-        snapshot
-            .ssh
-            .connect_timeout_seconds
-            .saturating_add(20)
-            .clamp(30, 330),
-    );
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
     command
@@ -201,7 +128,8 @@ pub async fn start_background(
         ssh_password: ssh_password.map(WirePassword::from_runtime),
     };
     let connection_name = envelope.snapshot.name.clone();
-    let startup = timeout(readiness_timeout, async {
+    let deadline = tokio::time::Instant::now() + readiness_timeout;
+    let startup = tokio::time::timeout_at(deadline, async {
         write_json_frame(&mut stdin, &envelope).await?;
         stdin.shutdown().await?;
         drop(stdin);
@@ -230,7 +158,13 @@ pub async fn start_background(
             // A concurrent start won the per-connection lease. Its socket may
             // still be between bind and readiness, so retry the private IPC.
             for _ in 0..100 {
-                if let Some(existing) = environment_one(&connection_name, paths).await? {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Some(existing) =
+                    client::wait_for_environment(&connection_name, paths, remaining).await?
+                {
                     return Ok(existing);
                 }
                 sleep(Duration::from_millis(50)).await;

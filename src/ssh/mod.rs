@@ -8,15 +8,14 @@ mod watchdog;
 
 #[cfg(target_os = "macos")]
 use crate::askpass::process_code_matches_current;
+pub use crate::model::RemoteForward;
 use crate::{
     askpass::AskpassBroker,
     config::ensure_control_dir,
     error::{ApError, Result},
 };
 pub(crate) use options::remove_loader_environment;
-pub use options::{
-    RemoteForward, SshAuth, SshOptions, SshTarget, build_master_args, system_ssh_executable,
-};
+pub use options::{SshAuth, SshOptions, SshTarget, build_master_args, system_ssh_executable};
 use options::{connection_target, format_forward, option_with_path, validate_ssh_executable};
 use std::{
     fs,
@@ -87,7 +86,7 @@ impl SshMaster {
         options.validate()?;
         let control = SshControlOptions::from(&options);
         let forwards = options.forwards.clone();
-        let startup_timeout = options.startup_timeout;
+        let deadline = Instant::now() + options.startup_timeout;
         prepare_control_parent(&options.control_socket)?;
         if options.control_socket.exists() {
             if control_check(&control).await {
@@ -211,7 +210,12 @@ impl SshMaster {
             .ok_or_else(|| ApError::coded("AP_SSH_STDERR", "failed to capture SSH stderr"))?;
         let (stderr, stderr_task) = capture_stderr(stderr_pipe);
 
-        let ssh_pid = match read_watchdog_report(&mut child, startup_timeout).await {
+        let ssh_pid = match read_watchdog_report(
+            &mut child,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await
+        {
             Ok(pid) => pid,
             Err(error) => {
                 stop_watchdog_after_start_failure(&mut child, &mut watchdog_liveness, None).await;
@@ -228,7 +232,6 @@ impl SshMaster {
             broker.set_ssh_pid(ssh_pid);
         }
 
-        let deadline = Instant::now() + startup_timeout;
         loop {
             if askpass.as_ref().is_some_and(AskpassBroker::is_finished) {
                 let broker = askpass.take().expect("checked above");
@@ -255,7 +258,10 @@ impl SshMaster {
                 let raw = stderr.raw_text();
                 return Err(ssh_exit_error(status.code(), &raw));
             }
-            if control_check(&control).await {
+            if tokio::time::timeout_at(deadline, control_check(&control))
+                .await
+                .unwrap_or(false)
+            {
                 if let Some(broker) = askpass.take()
                     && let Err(error) = broker.wait().await
                 {

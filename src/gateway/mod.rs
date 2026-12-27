@@ -5,6 +5,8 @@
 //! unauthenticated proxy, or connects to destinations through this machine's
 //! own network when no upstream proxy is configured.
 
+mod group;
+pub(crate) use group::GatewayGroup;
 mod http;
 mod socks;
 
@@ -129,12 +131,6 @@ impl RunningGateway {
     }
 }
 
-pub(crate) async fn shutdown_gateways(gateways: Vec<RunningGateway>) {
-    for gateway in gateways {
-        gateway.shutdown().await;
-    }
-}
-
 impl Drop for RunningGateway {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -142,6 +138,17 @@ impl Drop for RunningGateway {
             task.abort();
         }
     }
+}
+
+async fn bind_listener(upstream: Option<SocketAddr>) -> std::io::Result<TcpListener> {
+    if upstream.is_some_and(|address| !is_supported_loopback(address.ip()) || address.port() == 0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "upstream proxy must use a loopback address and a nonzero port",
+        ));
+    }
+
+    TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
 }
 
 /// Start one authenticated gateway on `127.0.0.1:0`.
@@ -153,19 +160,12 @@ pub async fn start_gateway(
     parent_cancel: CancellationToken,
 ) -> std::io::Result<RunningGateway> {
     let upstream = upstream.into();
-    if upstream.is_some_and(|address| !is_supported_loopback(address.ip()) || address.port() == 0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upstream proxy must use a loopback address and a nonzero port",
-        ));
-    }
-
-    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+    let listener = bind_listener(upstream).await?;
     let listen_addr = listener.local_addr()?;
     let cancel = parent_cancel.child_token();
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
-        run_accept_loop(listener, protocol, upstream, credential, task_cancel).await;
+        let _ = run_accept_loop(listener, protocol, upstream, credential, task_cancel).await;
     });
 
     Ok(RunningGateway {
@@ -196,15 +196,29 @@ async fn run_accept_loop(
     upstream: Option<SocketAddr>,
     credential: GatewayCredential,
     cancel: CancellationToken,
-) {
+) -> std::io::Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut children = tokio::task::JoinSet::new();
 
-    loop {
+    let mut retries = 0;
+    let result = loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            biased;
+            _ = cancel.cancelled() => break Ok(()),
+            Some(_) = children.join_next(), if !children.is_empty() => {}
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { break };
+                let stream = match accepted {
+                    Ok((stream,_)) => { retries=0; stream }
+                    Err(error) if matches!(error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted |
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock
+                    ) && retries<3 => {
+                        retries+=1;
+                        tokio::time::sleep(Duration::from_millis(20 * retries)).await;
+                        continue;
+                    }
+                    Err(error) => break Err(error),
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     // Refuse overload instead of queueing unauthenticated sockets.
                     drop(stream);
@@ -217,12 +231,12 @@ async fn run_accept_loop(
                     handle_connection(stream, protocol, upstream, credential, child_cancel).await;
                 });
             }
-            Some(_) = children.join_next(), if !children.is_empty() => {}
         }
-    }
+    };
 
     cancel.cancel();
     while children.join_next().await.is_some() {}
+    result
 }
 
 async fn handle_connection(

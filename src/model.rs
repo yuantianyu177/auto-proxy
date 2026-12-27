@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ApError, Result};
 
+/// A remote listener and the local gateway bound for that mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteForward {
+    pub remote_port: u16,
+    pub local_gateway: SocketAddr,
+}
+
 pub const CONFIG_VERSION: u32 = 2;
 pub const MIN_REMOTE_PORT: u16 = 1024;
 pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 15;

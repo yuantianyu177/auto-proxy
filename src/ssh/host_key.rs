@@ -1,5 +1,5 @@
 //! Interactive host-key verification before starting a detached SSH process.
-use std::{io::IsTerminal, path::Path, process::Stdio, time::Duration};
+use std::{io::IsTerminal, path::Path, process::Stdio};
 use tokio::{process::Command, time::timeout};
 
 use super::{
@@ -9,10 +9,8 @@ use crate::{
     config::AppPaths,
     error::{ApError, Result},
     model::ResolvedConnection,
+    timeouts::ConnectionTimeouts,
 };
-
-const HOST_KEY_TIMEOUT: Duration = Duration::from_secs(20);
-const HOST_KEY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostKeyProbe {
@@ -51,7 +49,7 @@ async fn ensure_host_key_with_executable(
         // stderr to avoid showing the expected authentication failure from this
         // authentication-free probe as if the actual connection had failed.
         .stderr(Stdio::piped());
-    timeout(HOST_KEY_CONFIRM_TIMEOUT, command.output())
+    timeout(ConnectionTimeouts::HOST_KEY_CONFIRM, command.output())
         .await
         .map_err(|_| {
             ApError::coded("AP_SSH_HOST_KEY_TIMEOUT", "Host-key confirmation timed out")
@@ -84,9 +82,12 @@ async fn probe_host_key(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let output = timeout(HOST_KEY_TIMEOUT, command.output())
-        .await
-        .map_err(|_| ApError::coded("AP_SSH_HOST_KEY_TIMEOUT", "Host-key check timed out"))??;
+    let output = timeout(
+        ConnectionTimeouts::new(connection.ssh.connect_timeout_seconds).startup,
+        command.output(),
+    )
+    .await
+    .map_err(|_| ApError::coded("AP_SSH_HOST_KEY_TIMEOUT", "Host-key check timed out"))??;
     let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
     if stderr.contains("remote host identification has changed") || stderr.contains("offending ") {
         return Err(ApError::coded(

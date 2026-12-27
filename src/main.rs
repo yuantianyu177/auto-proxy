@@ -83,26 +83,8 @@ async fn connect(
     }
 
     if let Some(existing) = supervisor::environment_one(name, paths).await? {
-        match existing.description.phase {
-            ConnectionPhase::Failed => {
-                let code = existing
-                    .description
-                    .error_code
-                    .as_deref()
-                    .unwrap_or("AP_SSH_FAILED");
-                return Err(ApError::coded(
-                    "AP_CONNECTION_FAILED",
-                    format!("Connection {name:?} failed ({code}); restart it with `ap {name} -r`"),
-                ));
-            }
-            ConnectionPhase::Closing => {
-                supervisor::wait_until_inactive(&existing.description, paths).await?;
-            }
-            _ => {
-                print_start_result(&existing, false);
-                return Ok(());
-            }
-        }
+        print_start_result(&existing, false);
+        return Ok(());
     }
 
     let snapshot = store.load_connection(name)?;
