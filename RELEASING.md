@@ -1,117 +1,51 @@
 # Releasing ap
 
-Stable releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `v<semver>` tag is pushed. The tag version must exactly match `Cargo.toml`. The workflow builds these four targets:
+[The release workflow](.github/workflows/release.yml) runs full CI and builds four targets:
 
 - `x86_64-unknown-linux-musl`
 - `aarch64-unknown-linux-musl`
 - `x86_64-apple-darwin`
 - `aarch64-apple-darwin`
 
-Each `tar.gz` must contain one top-level directory with exactly eight files: `ap`, `README.md`, `RELEASING.md`, `CHANGELOG.md`, `config.example.toml`, `LICENSE`, `LICENSE-MIT`, and `LICENSE-APACHE`.
+Linux binaries must be statically linked. macOS binaries use only an ad-hoc signature with identifier `dev.approxy.ap`; they are not Developer ID signed or notarized. Release notes state this before the matching version section from `CHANGELOG.md`.
 
-The complete release bundle must contain exactly five assets: four target archives and `SHA256SUMS`. The checksum file contains one entry for each archive and does not recursively contain its own hash. `verify-release-bundle.sh` verifies the checksums, exact archive membership, file types and permissions, and binary architectures. Linux artifacts must also be statically linked.
+Each archive contains one directory with exactly `ap`, `README.md`, `RELEASING.md`, `CHANGELOG.md`, `config.example.toml`, `LICENSE`, `LICENSE-MIT`, and `LICENSE-APACHE`. A bundle contains exactly four archives and `SHA256SUMS`. [verify-release-bundle.sh](scripts/verify-release-bundle.sh) checks hashes, membership, file types, permissions, architectures, and Linux static linking.
 
-## v2 release scope
+## Validate
 
-A release candidate must conform to the current v2 behavior and must not retain compatibility layers for the old CLI or configuration:
-
-- Users manually write `${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml` with `version = 2`.
-- SSH `host`, `port`, `user`, and optional `identity_file` values are defined directly in the ap configuration. Connections must not depend on the user's OpenSSH configuration files.
-- Host keys use ap's own `$XDG_STATE_HOME/ap/known_hosts` file.
-- When `identity_file` is present, ap uses the specified key. Otherwise, every explicit start or restart reads an SSH password from `/dev/tty` without echoing it.
-- The public CLI is `ap [OPTIONS] [CONNECTION]` and provides only `-f/-d/-r/-c/-l/-v/-h` and their long forms.
-- The CLI has no password option. SSH passwords are not stored; they remain in controlled memory only during initial authentication and are cleared immediately afterward.
-- Background connections are managed by per-connection supervisors. There is no login-startup or system-startup management interface.
-- Every explicit start or restart reads a new immutable configuration snapshot and generates new proxy credentials. Only key-authenticated connections reconnect automatically, reusing the original snapshot and credentials. Password-authenticated connections terminate after disconnection.
-- Both macOS and Linux follow the XDG separation of configuration, state, and runtime data.
-- All terminal output is concise and in English.
-
-`config.example.toml` is part of the stable release interface. Changes to the configuration schema, defaults, or authentication fields must update this file, the README, tests, and CHANGELOG in the same candidate commit.
-
-## macOS ad-hoc signatures
-
-Both macOS archives intentionally contain binaries with only an ad-hoc signature. The stable identifier `dev.approxy.ap` and ad-hoc CDHash support ap's internal process-identity checks, but provide no Apple publisher trust. The binaries are not signed with an Apple Developer ID or notarized. The release workflow requires no Apple certificate, private key, or signing secret; the `release` Environment remains only as a protected publication gate.
-
-GitHub Release notes must place this limitation before the version changelog, because macOS Gatekeeper may block the binaries or require manual approval.
-
-The remainder of the Release notes must contain the matching version section from `CHANGELOG.md` as direct Markdown text. Do not use GitHub-generated notes or replace the changelog with a link.
-
-`SHA256SUMS` verifies download integrity but does not authenticate an Apple code-signing identity. If trusted public macOS distribution becomes a requirement, add Developer ID signing and Apple notarization as explicit release gates rather than silently changing the artifact policy.
-
-Manual Release workflow runs and tagged releases build the same target archives. Manual runs upload a dry-run bundle but never create a GitHub Release. Only a `v<semver>` tag that points to a commit reachable from the default branch and exactly matches the version in `Cargo.toml` can enter the publication step.
-
-The repository should use a tag ruleset to prevent unauthorized creation, modification, or deletion of `v*` tags. The workflow confirms again before creating the draft and before publication that the tag still points to the commit being built, but only immutable tag rules can eliminate the final race window.
-
-Before installing a new version, use the old version to run `ap -c` and stop active supervisors. Then replace the binary and explicitly restart the required connections. Running processes do not automatically switch versions or configuration snapshots when the on-disk binary is replaced.
-
-## Automated pre-release checks
-
-Run these commands on the candidate commit:
+From a source checkout, complete the [development setup](README.md#development) and run the local checks.
 
 ```bash
-cargo fmt --all --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-cargo +1.88.0 check --locked --all-targets --all-features
-go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+mise lock --check
+mise run check
+mise run msrv
 ```
 
-Also confirm that `.github/workflows/ci.yml` passes. The Release workflow reuses the full CI suite, including Linux, macOS, MSRV, and isolated sshd integration tests, instead of maintaining a weaker duplicate set of checks. Throughput benchmarks do not run on shared runners by default. Use the CI workflow's manual entry point with `run_throughput` or `enforce_throughput` when throughput measurements or enforcement are required.
+The release workflow reuses CI's Linux/macOS, MSRV, workflow/script, and isolated sshd checks. Throughput measurement is optional through CI's `run_throughput` input; `enforce_throughput` requires at least 85% of raw OpenSSH throughput.
 
-Release testing must cover at least:
+Before a stable release, test the packaged binaries on real target systems. Cover foreground/background operation, direct and upstream proxy forwarding, interactive password authentication, host-key changes, denied forwarding, port conflicts, reconnection, and cleanup. Confirm credentials stay out of logs, status and process arguments. Acceptance records must not contain secrets or private connection details.
 
-- `ap -h` and `ap -v` expose only the new flat CLI and produce English output.
-- Configuration loading, an empty connection list, closing all connections, and error output under isolated XDG directories.
-- Rejection by v2 configuration parsing of unknown fields, relative or insecurely permissioned identity files, and insecure runtime directories.
-- OpenSSH argv always uses `-F /dev/null` and explicitly supplies the host, user, port, `known_hosts`, and authentication source.
-- Authentication, forwarding, half-close propagation, and cleanup for HTTP, HTTPS CONNECT, SOCKS5, and mixed mode.
-- Foreground/background supervisor startup, listing, per-connection and global restart/close operations, crash cleanup, and concurrent operations.
-- Editing the on-disk configuration does not affect active connections. An explicit restart uses a new snapshot and rotates proxy credentials, while network reconnection of a key-authenticated connection does not rotate credentials.
-- Key-authenticated connections reconnect automatically after disconnection. Passwords are cleared immediately after initial authentication, and password-authenticated connections terminate without reconnecting after disconnection.
-- Logs, status, argv, environment variables, runtime metadata, and crash context contain neither SSH passwords nor proxy tokens.
-
-## Target-system acceptance
-
-Cross-compilation does not replace testing on real target systems. A stable release must preserve records of at least these checks:
-
-- On currently supported macOS versions, verify `Signature=adhoc` and `Identifier=dev.approxy.ap` for both architecture artifacts, document the Gatekeeper behavior, and test help, XDG paths, foreground/background supervisors, password AskPass, and cleanup on real machines.
-- On supported Linux environments, verify that the musl artifacts run, and test secure path handling both with and without `XDG_RUNTIME_DIR` set.
-- Use an isolated sshd or VM where the remote has no default route, no public DNS, no ap installation, and only an unprivileged user. Test both an explicit identity file and interactive `/dev/tty` password authentication. Confirm that explicit starts and restarts prompt again, and that password-authenticated connections do not reconnect after disconnection.
-- Place an OpenSSH user configuration in the test user's home directory that would alter the target, commands, or forwards, and confirm that ap still uses only the direct SSH fields from v2 configuration.
-- Test remote forwarding when allowed and denied, remote port conflicts, first-use host-key confirmation, rejection of changed host keys, network disconnection, and automatic recovery.
-- Confirm that supervisors, OpenSSH processes, authentication gateways, local sockets, and remote listeners are all cleaned up after testing.
-
-Real-environment records must not contain host addresses, usernames, key paths, passwords, proxy tokens, or complete OpenSSH stderr. Remote acceptance testing must not perform destructive operations or require remote internet access.
-
-## Offline package verification
-
-Create one archive from an existing target binary:
+To package an existing target binary:
 
 ```bash
-bash scripts/package-release.sh \
-  aarch64-apple-darwin \
-  0.1.0 \
-  target/aarch64-apple-darwin/release/ap \
-  dist
+bash scripts/package-release.sh aarch64-apple-darwin 0.1.0 \
+  target/aarch64-apple-darwin/release/ap dist
 ```
 
-All four target archives must exist before verifying the complete bundle:
+Once all four archives exist:
 
 ```bash
 bash scripts/sha256sums.sh 0.1.0 dist
 bash scripts/verify-release-bundle.sh 0.1.0 dist
 ```
 
-The verification script rejects missing, extra, symbolic-link, duplicate, or unhashed assets in the bundle. It also rejects archives that omit `config.example.toml`, contain extra members or an invalid directory layout, include non-regular files or incorrect permissions, use the wrong architecture, or contain dynamically linked Linux binaries.
+## Publish
 
-## Stable release procedure
+1. Update `Cargo.toml` and the matching `CHANGELOG.md` version section. Update README and the configuration example when behavior changes.
+2. Pass CI and target-system acceptance on the candidate commit, then merge it into the default branch.
+3. Push a `v<semver>` tag matching the Cargo version and pointing to a commit reachable from the default branch. Protect `v*` tags with a repository ruleset.
+4. Approve the protected `release` environment when required. The workflow verifies the bundle, tag commit, and uploaded asset hashes before publishing its draft. The Release must contain exactly four archives and `SHA256SUMS`, besides GitHub's automatic source archives.
 
-1. Update the version in `Cargo.toml`, along with CHANGELOG, README, and `config.example.toml`.
-2. Complete the automated checks and target-system acceptance testing, and retain redacted results.
-3. Generate the complete bundle locally and pass `verify-release-bundle.sh`.
-4. Merge the candidate commit and confirm that its full CI run passes.
-5. Create and push a `v<semver>` tag matching the Cargo version.
-6. Confirm that the tagged workflow passes the full CI suite, creates all four archives, applies only the expected ad-hoc signatures to macOS binaries, generates `SHA256SUMS`, and verifies the bundle.
-7. The workflow first creates a private draft and publishes it only after verifying every remote asset's SHA-256 and the tag commit. Confirm that the GitHub Release contains the version changelog as direct text and exactly the four target archives and `SHA256SUMS`, in addition to GitHub's automatic source archives.
+Manual workflow runs produce dry-run bundles and never publish. Only the tagged workflow publishes releases. No Apple signing secrets are required.
 
-Never create a stable release from a manual dry-run artifact; only the tagged workflow may publish.
+Before replacing an installed binary, run `ap -c` with the old version. Install the new version and start the required connections again; running supervisors do not switch binaries or configuration automatically.

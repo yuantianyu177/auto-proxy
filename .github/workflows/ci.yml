@@ -189,12 +189,12 @@ jobs:
             openssh-server iproute2 iptables openssl
       - name: Set up isolated sshd fixture
         run: bash scripts/ci/setup-isolated-sshd.sh
-      - name: Test reverse-forward protocols and reconnection
+      - name: Test protocols, CLI lifecycle and reconnection
         run: timeout --signal=TERM --kill-after=30s 8m cargo test --locked --test direct_ssh_dev -- --ignored --nocapture
       - name: Test sshd policy failures and cleanup
         run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test sshd_policy_ci -- --ignored --nocapture
       - name: Test password-only OpenSSH AskPass
-        run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test openssh_password_linux -- --nocapture
+        run: timeout --signal=TERM --kill-after=30s 5m cargo test --locked --test openssh_password_linux -- --ignored --nocapture
       - name: Measure reverse-tunnel gateway throughput
         if: env.AP_RUN_THROUGHPUT_TEST == '1'
         run: timeout --signal=TERM --kill-after=30s 10m cargo test --locked --release --test throughput_ci -- --ignored --nocapture

@@ -1,6 +1,8 @@
 /target/
 /dist/
 /.ap-test/
+/mise.local.toml
+/mise.local.lock
 *.log
 .DS_Store
 .env

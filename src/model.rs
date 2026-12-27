@@ -18,11 +18,132 @@ pub const MAX_CONNECT_TIMEOUT_SECONDS: u64 = 300;
 /// restart reads a new document and turns one entry into an immutable
 /// [`ResolvedConnection`] snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ConfigDocument", into = "ConfigDocument")]
 pub struct Config {
     pub version: u32,
-    #[serde(default)]
     pub connections: BTreeMap<String, ConnectionConfig>,
+}
+
+// Keep the runtime model independent of the user-facing TOML layout. The
+// nested v2 layout remains readable; new documents serialize as [server2].
+#[derive(Serialize, Deserialize)]
+struct ConfigDocument {
+    version: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    connections: BTreeMap<String, ConnectionConfig>,
+    #[serde(flatten)]
+    flat_connections: BTreeMap<String, FlatConnectionConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlatConnectionConfig {
+    host: String,
+    port: u16,
+    user: String,
+    #[serde(default = "default_connect_timeout_seconds")]
+    connect_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<ProxyProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proxies: Vec<ProxyMapping>,
+}
+
+impl TryFrom<ConfigDocument> for Config {
+    type Error = String;
+
+    fn try_from(document: ConfigDocument) -> std::result::Result<Self, Self::Error> {
+        if !document.connections.is_empty() && !document.flat_connections.is_empty() {
+            return Err("Do not mix [connections.NAME.ssh] and [NAME] layouts".into());
+        }
+        let mut connections = document.connections;
+        for (name, flat) in document.flat_connections {
+            let proxies = if flat.proxies.is_empty() {
+                vec![ProxyMapping {
+                    protocol: flat
+                        .protocol
+                        .ok_or_else(|| format!("Connection {name:?} requires protocol"))?,
+                    local: flat.local,
+                    remote_port: flat
+                        .remote_port
+                        .ok_or_else(|| format!("Connection {name:?} requires remote_port"))?,
+                }]
+            } else {
+                if flat.protocol.is_some() || flat.local.is_some() || flat.remote_port.is_some() {
+                    return Err(format!(
+                        "Connection {name:?} must use either protocol/local/remote_port or proxies"
+                    ));
+                }
+                flat.proxies
+            };
+            connections.insert(
+                name,
+                ConnectionConfig {
+                    ssh: SshConfig {
+                        host: flat.host,
+                        port: flat.port,
+                        user: flat.user,
+                        connect_timeout_seconds: flat.connect_timeout_seconds,
+                        identity_file: flat.identity_file,
+                    },
+                    proxies,
+                },
+            );
+        }
+        Ok(Self {
+            version: document.version,
+            connections,
+        })
+    }
+}
+
+impl From<Config> for ConfigDocument {
+    fn from(config: Config) -> Self {
+        // The root "connections" key belongs to the legacy layout.
+        if config.connections.contains_key("connections")
+            || config.connections.contains_key("version")
+        {
+            return Self {
+                version: config.version,
+                connections: config.connections,
+                flat_connections: BTreeMap::new(),
+            };
+        }
+        let mut flat_connections = BTreeMap::new();
+        for (name, connection) in config.connections {
+            let mut proxies = connection.proxies;
+            let single = if proxies.len() == 1 {
+                proxies.pop()
+            } else {
+                None
+            };
+            flat_connections.insert(
+                name,
+                FlatConnectionConfig {
+                    host: connection.ssh.host,
+                    port: connection.ssh.port,
+                    user: connection.ssh.user,
+                    connect_timeout_seconds: connection.ssh.connect_timeout_seconds,
+                    identity_file: connection.ssh.identity_file,
+                    protocol: single.as_ref().map(|proxy| proxy.protocol),
+                    local: single.as_ref().and_then(|proxy| proxy.local),
+                    remote_port: single.as_ref().map(|proxy| proxy.remote_port),
+                    proxies,
+                },
+            );
+        }
+        Self {
+            version: config.version,
+            connections: BTreeMap::new(),
+            flat_connections,
+        }
+    }
 }
 
 impl Config {
@@ -74,18 +195,13 @@ pub struct SshConfig {
 
 impl SshConfig {
     pub fn validate(&self, connection_name: &str) -> Result<()> {
-        validate_ssh_host(&self.host)?;
-        validate_ssh_user(&self.user)?;
-        if self.port == 0 {
-            return Err(invalid_config(format!(
-                "Connection {connection_name:?} has an invalid SSH port"
-            )));
-        }
-        if !(1..=MAX_CONNECT_TIMEOUT_SECONDS).contains(&self.connect_timeout_seconds) {
-            return Err(invalid_config(format!(
-                "Connection {connection_name:?} connect_timeout_seconds must be between 1 and {MAX_CONNECT_TIMEOUT_SECONDS}"
-            )));
-        }
+        validate_ssh_fields(
+            connection_name,
+            &self.host,
+            self.port,
+            &self.user,
+            self.connect_timeout_seconds,
+        )?;
         if let Some(identity_file) = &self.identity_file {
             validate_absolute_path("SSH identity_file", identity_file, true)?;
         }
@@ -125,20 +241,13 @@ pub struct ResolvedConnection {
 impl ResolvedConnection {
     pub fn validate(&self) -> Result<()> {
         validate_name("connection", &self.name)?;
-        validate_ssh_host(&self.ssh.host)?;
-        validate_ssh_user(&self.ssh.user)?;
-        if self.ssh.port == 0 {
-            return Err(invalid_config(format!(
-                "Connection {:?} has an invalid SSH port",
-                self.name
-            )));
-        }
-        if !(1..=MAX_CONNECT_TIMEOUT_SECONDS).contains(&self.ssh.connect_timeout_seconds) {
-            return Err(invalid_config(format!(
-                "Connection {:?} connect_timeout_seconds must be between 1 and {MAX_CONNECT_TIMEOUT_SECONDS}",
-                self.name
-            )));
-        }
+        validate_ssh_fields(
+            &self.name,
+            &self.ssh.host,
+            self.ssh.port,
+            &self.ssh.user,
+            self.ssh.connect_timeout_seconds,
+        )?;
         match &self.ssh.auth {
             ResolvedSshAuth::Key { identity_file } => {
                 validate_absolute_path("SSH identity_file", identity_file, true)?
@@ -147,6 +256,28 @@ impl ResolvedConnection {
         }
         validate_proxy_mappings(&self.name, &self.proxies)
     }
+}
+
+fn validate_ssh_fields(
+    connection_name: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+    connect_timeout_seconds: u64,
+) -> Result<()> {
+    validate_ssh_host(host)?;
+    validate_ssh_user(user)?;
+    if port == 0 {
+        return Err(invalid_config(format!(
+            "Connection {connection_name:?} has an invalid SSH port"
+        )));
+    }
+    if !(1..=MAX_CONNECT_TIMEOUT_SECONDS).contains(&connect_timeout_seconds) {
+        return Err(invalid_config(format!(
+            "Connection {connection_name:?} connect_timeout_seconds must be between 1 and {MAX_CONNECT_TIMEOUT_SECONDS}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,23 +302,27 @@ impl fmt::Display for ProxyProtocol {
 #[serde(deny_unknown_fields)]
 pub struct ProxyMapping {
     pub protocol: ProxyProtocol,
-    pub local: SocketAddr,
+    /// An omitted endpoint forwards through this machine's network directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<SocketAddr>,
     pub remote_port: u16,
 }
 
 impl ProxyMapping {
     pub fn validate(&self) -> Result<()> {
-        if !is_supported_loopback(self.local.ip()) {
-            return Err(invalid_config(format!(
-                "Proxy mapping for remote port {} must use 127.0.0.1 or ::1 as its local endpoint",
-                self.remote_port
-            )));
-        }
-        if self.local.port() == 0 {
-            return Err(invalid_config(format!(
-                "Proxy mapping for remote port {} must not use local port zero",
-                self.remote_port
-            )));
+        if let Some(local) = self.local {
+            if !is_supported_loopback(local.ip()) {
+                return Err(invalid_config(format!(
+                    "Proxy mapping for remote port {} must use 127.0.0.1 or ::1 as its local endpoint",
+                    self.remote_port
+                )));
+            }
+            if local.port() == 0 {
+                return Err(invalid_config(format!(
+                    "Proxy mapping for remote port {} must not use local port zero",
+                    self.remote_port
+                )));
+            }
         }
         if self.remote_port < MIN_REMOTE_PORT {
             return Err(invalid_config(format!(
@@ -325,8 +460,133 @@ mod tests {
     fn mapping(local: &str, remote_port: u16) -> ProxyMapping {
         ProxyMapping {
             protocol: ProxyProtocol::Http,
-            local: local.parse().unwrap(),
+            local: Some(local.parse().unwrap()),
             remote_port,
+        }
+    }
+
+    #[test]
+    fn flat_connections_merge_ssh_and_proxy_fields_and_round_trip() {
+        let input = r#"
+version = 2
+[server2]
+host = "server.example"
+port = 22
+user = "alice"
+identity_file = "/keys/id_ed25519"
+protocol = "mixed"
+remote_port = 17890
+
+[password-server]
+host = "other.example"
+port = 2222
+user = "bob"
+protocol = "socks5"
+local = "[::1]:7891"
+remote_port = 17891
+"#;
+        let config: Config = toml::from_str(input).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.connections["server2"].ssh,
+            ssh(Some("/keys/id_ed25519"))
+        );
+        assert_eq!(config.connections["server2"].proxies[0].local, None);
+        assert_eq!(
+            config.connections["password-server"].ssh.identity_file,
+            None
+        );
+        assert_eq!(
+            config.connections["password-server"].proxies[0].local,
+            Some("[::1]:7891".parse().unwrap())
+        );
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("[server2]"));
+        assert!(!encoded.contains("[connections"));
+        assert!(!encoded.contains(".ssh]"));
+        assert!(!encoded.contains(".proxies]]"));
+        assert_eq!(toml::from_str::<Config>(&encoded).unwrap(), config);
+    }
+
+    #[test]
+    fn flat_connections_support_multiple_inline_mappings() {
+        let input = r#"
+version = 2
+[server2]
+host = "server.example"
+port = 22
+user = "alice"
+proxies = [
+    { protocol = "mixed", remote_port = 17890 },
+    { protocol = "http", local = "127.0.0.1:7890", remote_port = 17891 },
+]
+"#;
+        let config: Config = toml::from_str(input).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.connections["server2"].proxies.len(), 2);
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        let duplicate = input.replace("remote_port = 17891", "remote_port = 17890");
+        assert!(
+            toml::from_str::<Config>(&duplicate)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        for extra in [
+            "protocol = 'mixed'",
+            "local = '127.0.0.1:7890'",
+            "remote_port = 17892",
+        ] {
+            assert!(toml::from_str::<Config>(&format!("{input}\n{extra}")).is_err());
+        }
+    }
+
+    #[test]
+    fn flat_connections_reject_typos_missing_fields_and_invalid_values() {
+        let input = "version = 2\n[server2]\nhost = 'server.example'\nport = 22\nuser = 'alice'\nprotocol = 'mixed'\nremote_port = 17890\n";
+        for change in [
+            input.replace("protocol = 'mixed'", "protcol = 'mixed'"),
+            input.replace("remote_port = 17890", ""),
+            input.replace("protocol = 'mixed'", ""),
+            format!("{input}password = 'secret'\n"),
+            format!("{input}ssh = {{ host = 'other.example' }}\n"),
+        ] {
+            assert!(toml::from_str::<Config>(&change).is_err());
+        }
+        for change in [
+            input.replace("remote_port = 17890", "remote_port = 1023"),
+            format!("{input}local = '192.0.2.1:7890'\n"),
+            input.replace("[server2]", "['bad name']"),
+        ] {
+            assert!(
+                toml::from_str::<Config>(&change)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_legacy_connection_names_still_round_trip() {
+        for name in ["connections", "version"] {
+            let config = Config {
+                version: CONFIG_VERSION,
+                connections: BTreeMap::from([(
+                    name.into(),
+                    ConnectionConfig {
+                        ssh: ssh(None),
+                        proxies: vec![mapping("127.0.0.1:7890", 17890)],
+                    },
+                )]),
+            };
+            assert_eq!(
+                toml::from_str::<Config>(&toml::to_string(&config).unwrap()).unwrap(),
+                config
+            );
         }
     }
 
@@ -369,6 +629,32 @@ remote_port = 17890
             key.connections["dev"].ssh.identity_file.as_deref(),
             Some(std::path::Path::new("/keys/id_ed25519"))
         );
+    }
+
+    #[test]
+    fn direct_and_upstream_mappings_round_trip_and_share_port_validation() {
+        let direct: ProxyMapping =
+            toml::from_str("protocol = 'mixed'\nremote_port = 17890").unwrap();
+        direct.validate().unwrap();
+        assert_eq!(direct.local, None);
+        let serialized = serde_json::to_string(&direct).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProxyMapping>(&serialized).unwrap(),
+            direct
+        );
+        assert_eq!(
+            toml::from_str::<ProxyMapping>(&toml::to_string(&direct).unwrap()).unwrap(),
+            direct
+        );
+        let mut invalid = direct.clone();
+        invalid.remote_port = 1023;
+        assert!(invalid.validate().is_err());
+        let connection = ConnectionConfig {
+            ssh: ssh(None),
+            proxies: vec![direct, mapping("127.0.0.1:7890", 17890)],
+        };
+        assert!(connection.validate("dev").is_err());
+        assert!(mapping("127.0.0.1:0", 17890).validate().is_err());
     }
 
     #[test]

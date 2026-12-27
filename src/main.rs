@@ -78,7 +78,7 @@ async fn connect(
             ));
         }
         let snapshot = store.load_connection(name)?;
-        let ssh_password = prompt_ssh_password(&snapshot)?;
+        let ssh_password = prepare_connection(&snapshot, paths).await?;
         return supervisor::start_foreground(snapshot, ssh_password, paths).await;
     }
 
@@ -106,7 +106,7 @@ async fn connect(
     }
 
     let snapshot = store.load_connection(name)?;
-    let ssh_password = prompt_ssh_password(&snapshot)?;
+    let ssh_password = prepare_connection(&snapshot, paths).await?;
     let started = supervisor::start_background(snapshot, ssh_password, paths).await?;
     print_start_result(&started, true);
     Ok(())
@@ -171,16 +171,13 @@ async fn restart(store: &ConfigStore, paths: &AppPaths, scope: ConnectionScope) 
         .collect::<Vec<_>>();
     let snapshots = store.load_selected_connections(&names)?;
 
-    // Collect every required password before closing any supervisor. A
-    // cancelled prompt or invalid password must leave all active connections
-    // untouched, just like a malformed configuration edit does.
-    let prepared = snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let ssh_password = prompt_ssh_password(&snapshot)?;
-            Ok((snapshot, ssh_password))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Verify every host key and collect passwords before closing anything.
+    // Declining trust or cancelling a password prompt keeps active tunnels alive.
+    let mut prepared = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let ssh_password = prepare_connection(&snapshot, paths).await?;
+        prepared.push((snapshot, ssh_password));
+    }
 
     let mut failures = Vec::new();
     for ((snapshot, ssh_password), previous) in prepared.into_iter().zip(active) {
@@ -210,6 +207,14 @@ async fn restart(store: &ConfigStore, paths: &AppPaths, scope: ConnectionScope) 
             format!("Failed to restart {}", failures.join(", ")),
         ))
     }
+}
+
+async fn prepare_connection(
+    snapshot: &ResolvedConnection,
+    paths: &AppPaths,
+) -> Result<Option<SshPassword>> {
+    ssh::ensure_host_key(snapshot, paths).await?;
+    prompt_ssh_password(snapshot)
 }
 
 fn prompt_ssh_password(snapshot: &ResolvedConnection) -> Result<Option<SshPassword>> {
@@ -266,7 +271,7 @@ async fn list(paths: &AppPaths) -> Result<()> {
                     .ssh_pid
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "-".to_owned()),
-                connection.proxies.len().to_string(),
+                connection.proxy_count.to_string(),
                 connection.error_code.unwrap_or_else(|| "-".to_owned()),
             ]
         })
@@ -280,11 +285,11 @@ fn print_start_result(result: &StartResult, started: bool) {
     let name = &result.description.name;
     let phase = phase_name(result.description.phase);
     if started && result.description.phase == ConnectionPhase::Connected {
-        println!("Connected: {name}");
+        println!("# Connected: {name}");
     } else if let Some(error) = result.description.error_code.as_deref() {
-        println!("Connection {name} is {phase} ({error}).");
+        println!("# Connection {name} is {phase} ({error}).");
     } else {
-        println!("Connection {name} is {phase}.");
+        println!("# Connection {name} is {phase}.");
     }
     print_environment(&result.environment);
 }

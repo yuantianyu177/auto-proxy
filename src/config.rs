@@ -43,7 +43,7 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn discover() -> Result<Self> {
-        let home = dirs::home_dir().ok_or_else(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
             ApError::coded(
                 "AP_HOME_UNAVAILABLE",
                 "Unable to determine the current user's home directory",
@@ -178,14 +178,6 @@ impl ConfigStore {
         Self { paths }
     }
 
-    pub fn discover() -> Result<Self> {
-        Ok(Self::new(AppPaths::discover()?))
-    }
-
-    pub fn paths(&self) -> &AppPaths {
-        &self.paths
-    }
-
     /// Read and semantically validate one immutable configuration snapshot.
     pub fn load(&self) -> Result<Config> {
         ensure_private_dir(&self.paths.config_dir)?;
@@ -301,7 +293,7 @@ fn validate_identity_file(path: &Path) -> Result<()> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let file = options.open(path).map_err(|error| {
         ApError::coded(
             "AP_SSH_KEY_FILE_INVALID",
@@ -335,7 +327,7 @@ fn open_config_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let file = options.open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             ApError::coded(
@@ -419,7 +411,11 @@ fn ensure_owned_private_component(path: &Path) -> Result<()> {
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
-            builder.create(path)?;
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Err(error) => return Err(error.into()),
     }
@@ -623,6 +619,21 @@ remote_port = 17890
     }
 
     #[test]
+    fn resolves_direct_mapping_without_a_local_proxy_and_preserves_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let text = config_text(None).replace("local = \"127.0.0.1:7890\"", "");
+        write_private(&paths.config_file, &text);
+        let resolved = ConfigStore::new(paths).load_connection("dev").unwrap();
+        assert_eq!(resolved.proxies[0].local, None);
+        resolved.validate().unwrap();
+        let encoded = serde_json::to_string(&resolved).unwrap();
+        let decoded: ResolvedConnection = serde_json::from_str(&encoded).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded, resolved);
+    }
+
+    #[test]
     fn resolves_key_authentication() {
         let temp = tempfile::tempdir().unwrap();
         let paths = paths(&temp);
@@ -672,6 +683,135 @@ remote_port = 17890
             .unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].name, "dev");
+    }
+
+    #[test]
+    fn concurrent_runtime_creation_shares_the_validated_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            let tasks = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        paths.ensure_runtime()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for task in tasks {
+                task.join().unwrap().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn refuses_fifo_configuration_and_identity_files_without_waiting_for_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let fifo =
+            std::ffi::CString::new(paths.config_file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            ConfigStore::new(paths.clone()).load().unwrap_err().code(),
+            "AP_INSECURE_CONFIG"
+        );
+        assert_eq!(
+            validate_identity_file(&paths.config_file)
+                .unwrap_err()
+                .code(),
+            "AP_SSH_KEY_FILE_INVALID"
+        );
+    }
+
+    #[test]
+    fn rejects_writable_or_symlinked_configuration_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        write_private(&paths.config_file, &config_text(None));
+        fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o622)).unwrap();
+        assert_eq!(
+            ConfigStore::new(paths.clone()).load().unwrap_err().code(),
+            "AP_INSECURE_CONFIG"
+        );
+        fs::remove_file(&paths.config_file).unwrap();
+        let target = temp.path().join("target.toml");
+        write_private(&target, &config_text(None));
+        std::os::unix::fs::symlink(&target, &paths.config_file).unwrap();
+        assert_eq!(
+            ConfigStore::new(paths).load().unwrap_err().code(),
+            "AP_CONFIG_READ_FAILED"
+        );
+    }
+
+    #[test]
+    fn identity_files_must_be_private_regular_files_with_a_size_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("identity");
+        write_private(&key, "private key fixture");
+        validate_identity_file(&key).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            validate_identity_file(&key).unwrap_err().code(),
+            "AP_SSH_KEY_FILE_PERMISSIONS"
+        );
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        File::options()
+            .write(true)
+            .open(&key)
+            .unwrap()
+            .set_len(MAX_IDENTITY_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            validate_identity_file(&key).unwrap_err().code(),
+            "AP_SSH_KEY_FILE_INVALID"
+        );
+        let link = temp.path().join("linked-identity");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert_eq!(
+            validate_identity_file(&link).unwrap_err().code(),
+            "AP_SSH_KEY_FILE_INVALID"
+        );
+    }
+
+    #[test]
+    fn rejects_public_runtime_bases_and_symlinked_runtime_components() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let base = paths.runtime_dir.parent().unwrap();
+        fs::set_permissions(base, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            paths.ensure_runtime().unwrap_err().code(),
+            "AP_XDG_RUNTIME_INVALID"
+        );
+        fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = temp.path().join("target-runtime");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &paths.runtime_dir).unwrap();
+        assert_eq!(
+            paths.ensure_runtime().unwrap_err().code(),
+            "AP_INSECURE_PATH"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_configuration_and_accepts_the_documented_example() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        write_private(&paths.config_file, "");
+        File::options()
+            .write(true)
+            .open(&paths.config_file)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            ConfigStore::new(paths).load().unwrap_err().code(),
+            "AP_CONFIG_TOO_LARGE"
+        );
+        let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        example.validate().unwrap();
     }
 
     #[test]
@@ -725,7 +865,7 @@ remote_port = 17890
             },
             proxies: vec![ProxyMapping {
                 protocol: ProxyProtocol::Mixed,
-                local: "127.0.0.1:7890".parse().unwrap(),
+                local: Some("127.0.0.1:7890".parse().unwrap()),
                 remote_port: 17890,
             }],
         };

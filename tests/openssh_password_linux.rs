@@ -127,6 +127,7 @@ enum PasswordVariant {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the explicitly provisioned password-only sshd"]
 async fn real_password_only_openssh_uses_one_shot_askpass_and_cleans_up() {
     if std::env::var_os(ENABLE_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;

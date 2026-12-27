@@ -77,13 +77,14 @@ fn variable(name: &str, value: &str) -> EnvironmentVariable {
 }
 
 pub fn print_environment(blocks: &[EnvironmentBlock]) {
+    println!("# Copy and execute the following exports in the remote application's shell.");
     if blocks.len() > 1 {
-        println!("Choose one proxy block for each application; blocks may reuse variable names.");
+        println!("# Choose one proxy block for each application; blocks may reuse variable names.");
     }
     for block in blocks {
         println!();
         println!(
-            "Proxy ({} on 127.0.0.1:{}):",
+            "# Proxy ({} on 127.0.0.1:{}):",
             block.protocol, block.remote_port
         );
         for variable in &block.variables {
@@ -158,7 +159,7 @@ mod tests {
             },
             proxies: vec![ProxyMapping {
                 protocol,
-                local: "127.0.0.1:7890".parse().unwrap(),
+                local: Some("127.0.0.1:7890".parse().unwrap()),
                 remote_port: 17890,
             }],
         }

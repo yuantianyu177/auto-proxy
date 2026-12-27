@@ -2,10 +2,8 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -15,35 +13,29 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AppPaths;
 use crate::error::{ApError, Result};
 use crate::gateway::{RunningGateway, start_mapping_gateway};
-use crate::model::{
-    ProxyMapping, ProxyProtocol, ResolvedConnection, ResolvedSshAuth, is_supported_loopback,
-};
+use crate::model::{ProxyMapping, ProxyProtocol, ResolvedConnection, is_supported_loopback};
 use crate::secrets::{ProxyCredential, SshPassword};
 use crate::ssh::{
-    HostKeyPolicy, RemoteForward, SshAuth, SshMaster, SshOptions, SshTarget, option_with_path,
+    RemoteForward, SshMaster, SshOptions, connection_auth, connection_target, ensure_host_key,
     remove_loader_environment, system_ssh_executable,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const HOST_KEY_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckStatus {
     Passed,
     Failed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct DoctorCheck {
     pub name: String,
     pub status: CheckStatus,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
@@ -60,7 +52,6 @@ impl DoctorReport {
             name: name.into(),
             status: CheckStatus::Passed,
             message: message.into(),
-            code: None,
         });
     }
 
@@ -69,7 +60,6 @@ impl DoctorReport {
             name: name.into(),
             status: CheckStatus::Failed,
             message: error.to_string(),
-            code: Some(error.code().to_owned()),
         });
     }
 }
@@ -94,19 +84,26 @@ pub async fn diagnose(
         }
     };
 
-    if let Some(executable) = executable.as_ref() {
-        match ensure_host_key(executable, connection, paths).await {
+    if executable.is_some() {
+        match ensure_host_key(connection, paths).await {
             Ok(()) => report.pass("host-key", "The host key is trusted by ap"),
             Err(error) => report.fail("host-key", &error),
         }
     }
 
     for proxy in &connection.proxies {
+        let Some(local) = proxy.local else {
+            report.pass(
+                format!("direct-network:{}", proxy.remote_port),
+                "Direct forwarding enabled; destinations and DNS use this machine's network (Internet reachability is not probed)",
+            );
+            continue;
+        };
         let check_name = format!("local-proxy:{}", proxy.remote_port);
         match check_local_proxy(proxy).await {
             Ok(()) => report.pass(
                 check_name,
-                format!("{} responds as {}", proxy.local, proxy.protocol),
+                format!("{local} responds as {}", proxy.protocol),
             ),
             Err(error) => report.fail(check_name, &error),
         }
@@ -149,176 +146,22 @@ async fn openssh_version(executable: &Path) -> Result<String> {
     Ok(version)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostKeyProbe {
-    Known,
-    Unknown,
-}
-
-async fn ensure_host_key(
-    executable: &Path,
-    connection: &ResolvedConnection,
-    paths: &AppPaths,
-) -> Result<()> {
-    ssh_target(connection, paths).validate()?;
-    paths.ensure_known_hosts()?;
-    match probe_host_key(executable, connection, paths).await? {
-        HostKeyProbe::Known => return Ok(()),
-        HostKeyProbe::Unknown => {}
-    }
-    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
-        return Err(ApError::coded(
-            "AP_SSH_HOST_KEY_UNKNOWN",
-            "The host key is unknown; run diagnostics from an interactive terminal",
-        ));
-    }
-
-    let mut command = host_key_command(executable, connection, paths, "ask");
-    command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    let mut child = command.spawn()?;
-    if timeout(HOST_KEY_TIMEOUT, child.wait()).await.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    match probe_host_key(executable, connection, paths).await? {
-        HostKeyProbe::Known => Ok(()),
-        HostKeyProbe::Unknown => Err(ApError::coded(
-            "AP_SSH_HOST_KEY_UNKNOWN",
-            "The host key was not accepted",
-        )),
-    }
-}
-
-async fn probe_host_key(
-    executable: &Path,
-    connection: &ResolvedConnection,
-    paths: &AppPaths,
-) -> Result<HostKeyProbe> {
-    let mut command = host_key_command(executable, connection, paths, "yes");
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let output = timeout(HOST_KEY_TIMEOUT, command.output())
-        .await
-        .map_err(|_| ApError::coded("AP_SSH_HOST_KEY_TIMEOUT", "Host-key check timed out"))??;
-    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-    if stderr.contains("remote host identification has changed") || stderr.contains("offending ") {
-        return Err(ApError::coded(
-            "AP_SSH_HOST_KEY_CHANGED",
-            "The SSH host key changed; verify the server before editing ap's known_hosts file",
-        ));
-    }
-    if stderr.contains("host key verification failed")
-        || stderr.contains("no host key is known")
-        || stderr.contains("not found in")
-    {
-        return Ok(HostKeyProbe::Unknown);
-    }
-    if network_error(&stderr) {
-        return Err(ApError::coded(
-            "AP_SSH_UNREACHABLE",
-            "The SSH server is unreachable",
-        ));
-    }
-    if stderr.contains("permission denied") {
-        // Authentication failure proves that host-key verification completed.
-        return Ok(HostKeyProbe::Known);
-    }
-    Err(ApError::coded(
-        "AP_SSH_HOST_KEY_CHECK_FAILED",
-        "OpenSSH exited before host-key verification could be confirmed",
-    ))
-}
-
-fn host_key_command(
-    executable: &Path,
-    connection: &ResolvedConnection,
-    paths: &AppPaths,
-    strict: &str,
-) -> Command {
-    let ssh = &connection.ssh;
-    let mut command = Command::new(executable);
-    command
-        .arg("-F")
-        .arg("/dev/null")
-        .arg("-N")
-        .arg("-T")
-        .arg("-p")
-        .arg(ssh.port.to_string())
-        .arg("-l")
-        .arg(&ssh.user);
-    for option in [
-        "ControlMaster=no".to_owned(),
-        "ControlPath=none".to_owned(),
-        "ClearAllForwardings=yes".to_owned(),
-        "PreferredAuthentications=none".to_owned(),
-        "PubkeyAuthentication=no".to_owned(),
-        "PasswordAuthentication=no".to_owned(),
-        "KbdInteractiveAuthentication=no".to_owned(),
-        "GSSAPIAuthentication=no".to_owned(),
-        "HostbasedAuthentication=no".to_owned(),
-        "NumberOfPasswordPrompts=0".to_owned(),
-        format!("ConnectTimeout={}", ssh.connect_timeout_seconds),
-        "ConnectionAttempts=1".to_owned(),
-        "PermitLocalCommand=no".to_owned(),
-        "ProxyCommand=none".to_owned(),
-        "ProxyJump=none".to_owned(),
-        "KnownHostsCommand=none".to_owned(),
-        "GlobalKnownHostsFile=/dev/null".to_owned(),
-        format!("StrictHostKeyChecking={strict}"),
-        "HashKnownHosts=no".to_owned(),
-    ] {
-        command.arg("-o").arg(option);
-    }
-    command.arg("-o").arg(option_with_path(
-        "UserKnownHostsFile=",
-        &paths.known_hosts_file,
-    ));
-    command
-        .arg("--")
-        .arg(&ssh.host)
-        .env("LC_ALL", "C")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env_remove("SSH_ASKPASS")
-        .env_remove("AP_ASKPASS_MODE")
-        .env_remove("AP_ASKPASS_SOCKET")
-        .env_remove("AP_ASKPASS_NONCE")
-        .kill_on_drop(true);
-    remove_loader_environment(&mut command);
-    command
-}
-
-fn network_error(stderr: &str) -> bool {
-    [
-        "could not resolve hostname",
-        "connection refused",
-        "connection timed out",
-        "operation timed out",
-        "no route to host",
-        "network is unreachable",
-    ]
-    .iter()
-    .any(|needle| stderr.contains(needle))
-}
-
 pub async fn check_local_proxy(proxy: &ProxyMapping) -> Result<()> {
-    if !is_supported_loopback(proxy.local.ip()) {
+    let Some(local) = proxy.local else {
+        return Ok(());
+    };
+    if !is_supported_loopback(local.ip()) {
         return Err(ApError::coded(
             "AP_NON_LOOPBACK_PROXY",
-            format!("Local proxy {} is not a loopback endpoint", proxy.local),
+            format!("Local proxy {local} is not a loopback endpoint"),
         ));
     }
     match proxy.protocol {
-        ProxyProtocol::Http => check_http(proxy.local).await,
-        ProxyProtocol::Socks5 => check_socks5(proxy.local).await,
+        ProxyProtocol::Http => check_http(local).await,
+        ProxyProtocol::Socks5 => check_socks5(local).await,
         ProxyProtocol::Mixed => {
-            check_http(proxy.local).await?;
-            check_socks5(proxy.local).await
+            check_http(local).await?;
+            check_socks5(local).await
         }
     }
 }
@@ -433,10 +276,9 @@ async fn check_remote_forward(
             local_gateway: gateway.listen_addr,
         })
         .collect::<Vec<_>>();
-    let target = ssh_target(connection, paths);
-    let auth = ssh_auth(connection, password)?;
-    let options = SshOptions::new(target, paths.doctor_control_socket(), forwards, auth)?
-        .with_host_key_policy(HostKeyPolicy::Strict);
+    let target = connection_target(connection, paths.known_hosts_file.clone());
+    let auth = connection_auth(connection, password)?;
+    let options = SshOptions::new(target, paths.doctor_control_socket(), forwards, auth)?;
     let result = match SshMaster::start(options).await {
         Ok(master) => master.shutdown().await,
         Err(error) => Err(error),
@@ -444,38 +286,6 @@ async fn check_remote_forward(
     cancel.cancel();
     shutdown_gateways(gateways).await;
     result
-}
-
-pub fn ssh_target(connection: &ResolvedConnection, paths: &AppPaths) -> SshTarget {
-    SshTarget {
-        host: connection.ssh.host.clone(),
-        user: connection.ssh.user.clone(),
-        port: connection.ssh.port,
-        known_hosts: paths.known_hosts_file.clone(),
-        connect_timeout: Duration::from_secs(connection.ssh.connect_timeout_seconds),
-    }
-}
-
-pub fn ssh_auth(connection: &ResolvedConnection, password: Option<SshPassword>) -> Result<SshAuth> {
-    match &connection.ssh.auth {
-        ResolvedSshAuth::Key { identity_file } => Ok(SshAuth::Key {
-            identity_file: identity_file.clone(),
-        }),
-        ResolvedSshAuth::Password => {
-            let password = password.ok_or_else(|| {
-                ApError::coded(
-                    "AP_PASSWORD_REQUIRED",
-                    format!(
-                        "SSH password is required for connection {:?}",
-                        connection.name
-                    ),
-                )
-            })?;
-            Ok(SshAuth::Password {
-                provider: Arc::new(move || Ok(password.copy())),
-            })
-        }
-    }
 }
 
 async fn shutdown_gateways(gateways: Vec<RunningGateway>) {

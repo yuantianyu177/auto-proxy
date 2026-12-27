@@ -1,0 +1,376 @@
+use super::client::send_request_to_path;
+use super::ipc::*;
+use super::*;
+use crate::model::{ProxyMapping, ProxyProtocol, ResolvedSshConfig};
+use crate::secrets::ProxyCredential;
+use std::{fs, os::unix::fs::PermissionsExt};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
+use zeroize::Zeroizing;
+
+fn paths(temp: &TempDir) -> AppPaths {
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    AppPaths::from_xdg_dirs(
+        temp.path().join("config"),
+        temp.path().join("state"),
+        runtime,
+    )
+    .unwrap()
+}
+
+fn short_temp() -> TempDir {
+    // macOS test sandboxes may deny Unix-domain sockets in the system
+    // temporary directory even when ordinary files are allowed there.
+    // The repository path is short enough to retain sockaddr_un headroom.
+    tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap()
+}
+
+fn snapshot() -> ResolvedConnection {
+    ResolvedConnection {
+        name: "dev".into(),
+        ssh: ResolvedSshConfig {
+            host: "server.example".into(),
+            port: 22,
+            user: "alice".into(),
+            connect_timeout_seconds: 15,
+            auth: ResolvedSshAuth::Password,
+        },
+        proxies: vec![ProxyMapping {
+            protocol: ProxyProtocol::Mixed,
+            local: Some("127.0.0.1:7890".parse().unwrap()),
+            remote_port: 17890,
+        }],
+    }
+}
+
+fn shared(secret: &str) -> Arc<SharedSupervisor> {
+    shared_named("dev", secret)
+}
+
+fn shared_named(name: &str, secret: &str) -> Arc<SharedSupervisor> {
+    let snapshot = snapshot();
+    let credential = ProxyCredential::from_parts("ap", secret);
+    Arc::new(SharedSupervisor {
+        name: name.into(),
+        instance_id: Uuid::new_v4(),
+        state: RwLock::new(RuntimeState {
+            phase: ConnectionPhase::Connected,
+            ssh_pid: Some(123),
+            error_code: None,
+        }),
+        proxy_count: 1,
+        environment: environment_blocks(&snapshot, &credential),
+        cancel: CancellationToken::new(),
+    })
+}
+
+#[test]
+fn connection_socket_key_is_stable_and_name_free() {
+    let first = connection_key("dev");
+    assert_eq!(first, connection_key("dev"));
+    assert_ne!(first, connection_key("prod"));
+    assert!(!first.contains("dev"));
+    assert_eq!(first.len(), 32);
+}
+
+#[test]
+fn password_auth_requires_runtime_secret() {
+    let snapshot = snapshot();
+    let error = validate_runtime_password(&snapshot, None).unwrap_err();
+    assert_eq!(error.code(), "AP_SSH_PASSWORD_REQUIRED");
+
+    let password = SshPassword::new("top-secret".to_owned()).unwrap();
+    validate_runtime_password(&snapshot, Some(&password)).unwrap();
+}
+
+#[test]
+fn only_key_authentication_can_reconnect_without_user_input() {
+    assert!(!supports_automatic_reconnect(&ResolvedSshAuth::Password));
+    assert!(supports_automatic_reconnect(&ResolvedSshAuth::Key {
+        identity_file: PathBuf::from("/keys/id_ed25519"),
+    }));
+}
+
+#[test]
+fn wire_password_round_trips_through_startup_encoding() {
+    let password = SshPassword::new("top-secret".to_owned()).unwrap();
+    let wire = WirePassword::from_runtime(password);
+    let encoded = Zeroizing::new(serde_json::to_vec(&wire).unwrap());
+    let decoded: WirePassword = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(
+        decoded.into_runtime().unwrap().copy().as_str(),
+        "top-secret"
+    );
+}
+
+#[tokio::test]
+async fn description_is_secret_free() {
+    let description = shared("top-secret").describe().await;
+    let encoded = serde_json::to_string(&description).unwrap();
+    assert!(!encoded.contains("top-secret"));
+    assert!(!encoded.contains("http_proxy"));
+    assert_eq!(description.phase, ConnectionPhase::Connected);
+}
+
+#[tokio::test]
+async fn private_ipc_reuses_the_same_environment() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let shared = shared("stable-secret");
+    let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
+
+    let first = environment_one("dev", &paths).await.unwrap().unwrap();
+    let second = environment_one("dev", &paths).await.unwrap().unwrap();
+    assert_eq!(
+        first.environment[0].variables[0].value,
+        second.environment[0].variables[0].value
+    );
+    assert!(
+        first.environment[0].variables[0]
+            .value
+            .contains("stable-secret")
+    );
+
+    shared.cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn close_request_cancels_the_supervisor() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let shared = shared("secret");
+    let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
+    let reply = send_request_to_path(
+        &socket,
+        SupervisorRequest::Close {
+            expected_name: "dev".into(),
+            expected_instance_id: shared.instance_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reply,
+        Some(SupervisorReply::Closing { name, instance_id })
+            if name == "dev" && instance_id == shared.instance_id
+    ));
+    timeout(Duration::from_secs(1), shared.cancel.cancelled())
+        .await
+        .unwrap();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn binding_reclaims_only_an_owned_stale_socket() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let stale = UnixListener::bind(&socket).unwrap();
+    drop(stale);
+    let binding = bind_supervisor(&paths, "dev").unwrap();
+    assert!(socket.exists());
+    drop(binding);
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn expected_name_blocks_collision_reads_and_closes() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let shared = shared_named("other", "must-not-leak");
+    let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
+
+    let environment = send_request_to_path(
+        &socket,
+        SupervisorRequest::Environment {
+            expected_name: "dev".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(environment, Some(SupervisorReply::Error { .. })));
+
+    let close = send_request_to_path(
+        &socket,
+        SupervisorRequest::Close {
+            expected_name: "dev".into(),
+            expected_instance_id: shared.instance_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(close, Some(SupervisorReply::Error { .. })));
+    assert!(!shared.cancel.is_cancelled());
+
+    shared.cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn expected_instance_blocks_replacement_close() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let shared = shared("must-stay-active");
+    let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
+
+    let close = send_request_to_path(
+        &socket,
+        SupervisorRequest::Close {
+            expected_name: "dev".into(),
+            expected_instance_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(close, Some(SupervisorReply::Error { .. })));
+    assert!(!shared.cancel.is_cancelled());
+
+    shared.cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn connecting_supervisor_is_listed_and_closeable() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let listener = binding.take_listener();
+    let shared = shared("bootstrap-secret");
+    shared.state.write().await.phase = ConnectionPhase::Connecting;
+    let server = tokio::spawn(serve_ipc(listener, Arc::clone(&shared)));
+    let cleanup = tokio::spawn(async move {
+        server.await.unwrap().unwrap();
+        drop(binding);
+    });
+
+    let active = list_active(&paths).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].instance_id, shared.instance_id);
+    assert_eq!(active[0].phase, ConnectionPhase::Connecting);
+    assert!(close_instance(&active[0], &paths).await.unwrap());
+    assert!(shared.cancel.is_cancelled());
+
+    cleanup.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_ipc_clients_expire_and_shutdown_closes_pending_requests() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let shared = shared("must-not-leak");
+    let server = tokio::spawn(serve_ipc(binding.take_listener(), Arc::clone(&shared)));
+    let socket = supervisor_socket_path(&paths, "dev");
+    let mut idle = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let mut byte = [0; 1];
+    assert_eq!(
+        timeout(IPC_TIMEOUT + Duration::from_secs(1), idle.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    let mut pending = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    pending.write_all(b"{\"command\":").await.unwrap();
+    shared.cancel.cancel();
+    timeout(Duration::from_secs(1), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let result = timeout(Duration::from_secs(1), pending.read(&mut byte))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Ok(0) | Err(_)),
+        "IPC task survived supervisor shutdown"
+    );
+    drop(binding);
+}
+
+#[tokio::test]
+async fn ipc_refuses_excess_clients_and_reaps_all_pending_requests() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let shared = shared("bounded-secret");
+    let server = tokio::spawn(serve_ipc(binding.take_listener(), Arc::clone(&shared)));
+    let socket = supervisor_socket_path(&paths, "dev");
+    let mut pending = Vec::new();
+    for _ in 0..MAX_IPC_CLIENTS {
+        pending.push(tokio::net::UnixStream::connect(&socket).await.unwrap());
+    }
+    let mut excess = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(1), excess.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    shared.cancel.cancel();
+    timeout(Duration::from_secs(1), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for mut client in pending {
+        let closed = timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    }
+}
+
+#[tokio::test]
+async fn list_propagates_a_supervisor_protocol_error() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let socket = supervisor_socket_path(&paths, "dev");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _: SupervisorRequest = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+        stream.write_all(b"{}\n").await.unwrap();
+    });
+
+    let error = list_active(&paths).await.unwrap_err();
+    assert_eq!(error.code(), "AP_SUPERVISOR_PROTOCOL");
+
+    server.await.unwrap();
+    let _ = fs::remove_file(socket);
+}

@@ -6,11 +6,16 @@
 //! by temporary listeners on this machine, so `direct` needs no Internet or
 //! DNS access.
 
-use std::{net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+#[path = "common/cli.rs"]
+mod cli_fixture;
+mod common;
+
+use std::{net::SocketAddr, time::Duration};
 
 use auto_proxy::{
-    gateway::{GatewayCredential, GatewayProtocol, start_gateway},
-    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, SshTarget, system_ssh_executable},
+    gateway::{GatewayCredential, start_gateway},
+    model::ProxyProtocol,
+    ssh::{RemoteForward, SshAuth, SshMaster, SshOptions, system_ssh_executable},
 };
 use base64::{
     Engine as _,
@@ -19,11 +24,16 @@ use base64::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::{Child, Command},
+    process::Child,
     sync::{mpsc, oneshot},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+use common::{
+    choose_local_ports, distinct_high_ports, key_target_from_env, spawn_local_forward,
+    wait_for_local_forward,
+};
 
 const RUN_ENV: &str = "AP_RUN_DIRECT_SSH_DEV_TEST";
 const HOST_ENV: &str = "AP_DIRECT_SSH_DEV_HOST";
@@ -43,8 +53,7 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
         return;
     }
 
-    let target = direct_target_from_env();
-    let identity_file = PathBuf::from(required_env(IDENTITY_ENV));
+    let target = key_target_from_env(HOST_ENV, PORT_ENV, USER_ENV, KNOWN_HOSTS_ENV, IDENTITY_ENV);
     let ssh_executable = system_ssh_executable().expect("trusted system OpenSSH is unavailable");
 
     let (http_upstream, mut observed_http, http_mock_task) = spawn_mock_http_proxy().await;
@@ -52,8 +61,7 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
     let proxy_token = random_proxy_token();
     let credential = GatewayCredential::new("ap", &proxy_token);
     let http_gateway = start_gateway(
-        "direct-http",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         http_upstream,
         credential.clone(),
         CancellationToken::new(),
@@ -61,8 +69,7 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
     .await
     .expect("failed to start local HTTP authentication gateway");
     let socks_gateway = start_gateway(
-        "direct-socks",
-        GatewayProtocol::Socks5,
+        ProxyProtocol::Socks5,
         socks_upstream,
         credential,
         CancellationToken::new(),
@@ -70,10 +77,10 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
     .await
     .expect("failed to start local SOCKS5 authentication gateway");
 
-    let (http_remote_port, socks_remote_port) = random_distinct_high_ports();
+    let (http_remote_port, socks_remote_port) = distinct_high_ports();
     let temporary = tempfile::tempdir_in("/tmp").expect("failed to create private temp directory");
     let options = SshOptions::new(
-        target.clone(),
+        target.target.clone(),
         temporary.path().join("master.sock"),
         vec![
             RemoteForward {
@@ -86,7 +93,7 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
             },
         ],
         SshAuth::Key {
-            identity_file: identity_file.clone(),
+            identity_file: target.identity_file.clone(),
         },
     )
     .expect("failed to construct SSH options")
@@ -97,15 +104,15 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
 
     // The second explicit SSH connection only exposes the two remote loopback
     // listeners back to this test.
-    let (http_local_port, socks_local_port) = choose_distinct_local_ports().await;
+    let local_ports = choose_local_ports(2).await;
+    let (http_local_port, socks_local_port) = (local_ports[0], local_ports[1]);
     let mut local_forward = spawn_local_forward(
         &ssh_executable,
         &target,
-        &identity_file,
-        http_local_port,
-        http_remote_port,
-        socks_local_port,
-        socks_remote_port,
+        &[
+            (http_local_port, http_remote_port),
+            (socks_local_port, socks_remote_port),
+        ],
     );
     let wrong_authorization = BASE64.encode("ap:definitely-wrong");
     let bad_request = format!(
@@ -117,7 +124,6 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
     let bad_response =
         wait_for_http_gateway(&mut local_forward, http_local_port, &bad_request).await;
     assert!(bad_response.starts_with(b"HTTP/1.1 407"));
-    assert!(http_gateway.stats.snapshot().authentication_failures >= 1);
     assert!(
         timeout(Duration::from_millis(300), observed_http.recv())
             .await
@@ -204,6 +210,227 @@ async fn direct_ssh_reverse_forward_protocols_and_reconnect() {
     socks_gateway.shutdown().await;
     http_mock_task.abort();
     socks_mock_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires explicit direct SSH destination variables"]
+async fn cli_lifecycle_keeps_snapshots_reconnects_and_rotates_credentials_on_restart() {
+    use auto_proxy::{
+        model::{Config, ConnectionConfig, ProxyMapping, SshConfig},
+        supervisor::{self, ConnectionPhase},
+    };
+    use std::collections::BTreeMap;
+
+    if std::env::var(RUN_ENV).as_deref() != Ok("1") {
+        eprintln!("skipped: set {RUN_ENV}=1 to authorize the real direct SSH test");
+        return;
+    }
+    let target = key_target_from_env(HOST_ENV, PORT_ENV, USER_ENV, KNOWN_HOSTS_ENV, IDENTITY_ENV);
+    let cli = cli_fixture::CliSandbox::new();
+    let paths = cli.paths();
+    paths.ensure_known_hosts().unwrap();
+    std::fs::copy(&target.target.known_hosts, &paths.known_hosts_file).unwrap();
+    let (first_port, second_port) = distinct_high_ports();
+    let mut config = Config {
+        version: 2,
+        connections: BTreeMap::from([(
+            "dev".to_owned(),
+            ConnectionConfig {
+                ssh: SshConfig {
+                    host: target.target.host.clone(),
+                    port: target.target.port,
+                    user: target.target.user.clone(),
+                    connect_timeout_seconds: 10,
+                    identity_file: Some(target.identity_file.clone()),
+                },
+                proxies: vec![ProxyMapping {
+                    protocol: ProxyProtocol::Mixed,
+                    local: None,
+                    remote_port: first_port,
+                }],
+            },
+        )]),
+    };
+    cli.write_config(&toml::to_string(&config).unwrap());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| cli.success(["dev"]));
+        let second = scope.spawn(|| cli.success(["dev"]));
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    let first = supervisor::environment_one("dev", &paths)
+        .await
+        .unwrap()
+        .unwrap();
+    cli.success(["dev"]);
+    let repeated = supervisor::environment_one("dev", &paths)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.description.instance_id,
+        repeated.description.instance_id
+    );
+    assert!(first.environment[0].variables[0].value == repeated.environment[0].variables[0].value);
+
+    let (origin, mut observations, origin_task) = spawn_mock_http_proxy().await;
+    let ports = choose_local_ports(2).await;
+    let mut forward = spawn_local_forward(
+        &system_ssh_executable().unwrap(),
+        &target,
+        &[(ports[0], first_port), (ports[1], second_port)],
+    );
+    let _ = wait_for_local_forward(&mut forward, ports[0]).await;
+    let token = |result: &supervisor::StartResult| {
+        let url = &result.environment[0].variables[0].value;
+        let password = url
+            .strip_prefix("http://ap:")
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap();
+        BASE64.encode(format!("ap:{password}"))
+    };
+    let request = |auth: &str| {
+        format!(
+            "GET http://localhost:{}/check HTTP/1.1\r\nHost: localhost\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n",
+            origin.port()
+        )
+    };
+    let first_auth = token(&first);
+    let response = wait_for_http_gateway(&mut forward, ports[0], &request(&first_auth)).await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(
+        recv_http_observation(&mut observations)
+            .await
+            .starts_with("GET /check HTTP/1.1")
+    );
+
+    // Failed restarts validate configuration before touching active connections.
+    cli.write_config("version = 0\n");
+    cli.success(["dev"]);
+    assert!(
+        cli.failure(["dev", "-r"])
+            .contains("AP_CONFIG_VERSION_UNSUPPORTED")
+    );
+    assert_eq!(
+        supervisor::describe_one("dev", &paths)
+            .await
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        first.description.instance_id
+    );
+
+    // Automatic reconnection must keep both the snapshot and credential.
+    let old_pid = first.description.ssh_pid.unwrap();
+    assert_eq!(unsafe { libc::kill(old_pid as i32, libc::SIGKILL) }, 0);
+    let recovered = timeout(Duration::from_secs(25), async {
+        loop {
+            let current = supervisor::environment_one("dev", &paths)
+                .await
+                .unwrap()
+                .unwrap();
+            if current.description.phase == ConnectionPhase::Connected
+                && current.description.ssh_pid != Some(old_pid)
+            {
+                break current;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("key connection did not reconnect");
+    assert_eq!(
+        recovered.description.instance_id,
+        first.description.instance_id
+    );
+    assert!(
+        token(&recovered) == first_auth,
+        "automatic reconnection rotated credentials"
+    );
+
+    config.connections.get_mut("dev").unwrap().proxies[0].remote_port = second_port;
+    cli.write_config(&toml::to_string(&config).unwrap());
+    cli.success(["dev", "-r"]);
+    let restarted = supervisor::environment_one("dev", &paths)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        restarted.description.instance_id,
+        first.description.instance_id
+    );
+    let new_auth = token(&restarted);
+    assert!(
+        new_auth != first_auth,
+        "explicit restart did not rotate credentials"
+    );
+    assert_eq!(restarted.environment[0].remote_port, second_port);
+    let response = wait_for_http_gateway(&mut forward, ports[1], &request(&new_auth)).await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(
+        recv_http_observation(&mut observations)
+            .await
+            .starts_with("GET /check HTTP/1.1")
+    );
+    assert_reverse_forward_gone(&mut forward, ports[0], &first_auth).await;
+
+    cli.success(["-l"]);
+    cli.success(["-r"]);
+    let global_restart = supervisor::environment_one("dev", &paths)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        global_restart.description.instance_id,
+        restarted.description.instance_id
+    );
+    assert!(token(&global_restart) != new_auth);
+    cli.success(["-c"]);
+    assert!(
+        supervisor::describe_one("dev", &paths)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_reverse_forward_gone(&mut forward, ports[1], &new_auth).await;
+
+    let mut foreground = tokio::process::Command::from(cli.command(["dev", "-f"]))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(25), async {
+        loop {
+            assert!(
+                foreground.try_wait().unwrap().is_none(),
+                "foreground exited before readiness"
+            );
+            if supervisor::describe_one("dev", &paths)
+                .await
+                .unwrap()
+                .is_some_and(|description| description.phase == ConnectionPhase::Connected)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("foreground did not become ready");
+    assert!(supervisor::close_one("dev", &paths).await.unwrap());
+    assert!(
+        timeout(Duration::from_secs(5), foreground.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let _ = forward.start_kill();
+    let _ = timeout(Duration::from_secs(5), forward.wait()).await;
+    origin_task.abort();
 }
 
 async fn spawn_mock_http_proxy() -> (
@@ -416,110 +643,6 @@ async fn exercise_socks_domain(
     );
 }
 
-fn spawn_local_forward(
-    ssh_executable: &std::path::Path,
-    target: &SshTarget,
-    identity_file: &std::path::Path,
-    http_local_port: u16,
-    http_remote_port: u16,
-    socks_local_port: u16,
-    socks_remote_port: u16,
-) -> Child {
-    let mut command = Command::new(ssh_executable);
-    command
-        .args([
-            "-F",
-            "/dev/null",
-            "-N",
-            "-T",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "ForwardX11=no",
-            "-o",
-            "PermitLocalCommand=no",
-            "-o",
-            "RemoteCommand=none",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-        ])
-        .arg("-p")
-        .arg(target.port.to_string())
-        .arg("-l")
-        .arg(&target.user)
-        .arg("-i")
-        .arg(identity_file)
-        .arg("-o")
-        .arg("IdentitiesOnly=yes")
-        .arg("-o")
-        .arg("IdentityAgent=none")
-        .arg("-o")
-        .arg("PasswordAuthentication=no")
-        .arg("-o")
-        .arg("KbdInteractiveAuthentication=no")
-        .arg("-o")
-        .arg("GlobalKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            target.known_hosts.display()
-        ))
-        .arg("-o")
-        .arg("StrictHostKeyChecking=yes")
-        .arg("-o")
-        .arg("CanonicalizeHostname=no")
-        .arg("-o")
-        .arg("ProxyCommand=none")
-        .arg("-o")
-        .arg("ProxyJump=none")
-        .arg("-o")
-        .arg("KnownHostsCommand=none")
-        .arg("-L")
-        .arg(format!(
-            "127.0.0.1:{http_local_port}:127.0.0.1:{http_remote_port}"
-        ))
-        .arg("-L")
-        .arg(format!(
-            "127.0.0.1:{socks_local_port}:127.0.0.1:{socks_remote_port}"
-        ))
-        .arg("--")
-        .arg(&target.host)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    command
-        .spawn()
-        .expect("failed to start direct local-forward process")
-}
-
-fn direct_target_from_env() -> SshTarget {
-    SshTarget {
-        host: required_env(HOST_ENV),
-        port: required_port(PORT_ENV),
-        user: required_env(USER_ENV),
-        known_hosts: PathBuf::from(required_env(KNOWN_HOSTS_ENV)),
-        connect_timeout: Duration::from_secs(10),
-    }
-}
-
-fn required_env(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"))
-}
-
-fn required_port(name: &str) -> u16 {
-    required_env(name)
-        .parse::<u16>()
-        .unwrap_or_else(|_| panic!("{name} must be a valid SSH port"))
-}
-
 async fn send_http_request(local_forward: &mut Child, port: u16, request: &str) -> Vec<u8> {
     let mut client = connect_local(local_forward, port).await;
     send_http_request_on(&mut client, request).await
@@ -617,41 +740,12 @@ async fn read_headers(stream: &mut TcpStream) -> Vec<u8> {
     bytes
 }
 
-fn random_distinct_high_ports() -> (u16, u16) {
-    let first = random_high_port();
-    loop {
-        let second = random_high_port();
-        if first != second {
-            return (first, second);
-        }
-    }
-}
-
-fn random_high_port() -> u16 {
-    let mut random = [0_u8; 2];
-    getrandom::fill(&mut random).expect("OS randomness unavailable");
-    40_000 + (u16::from_ne_bytes(random) % 20_000)
-}
-
 fn random_proxy_token() -> String {
     let mut random = [0_u8; 32];
     getrandom::fill(&mut random).expect("OS randomness unavailable");
     let token = URL_SAFE_NO_PAD.encode(random);
     random.fill(0);
     token
-}
-
-async fn choose_distinct_local_ports() -> (u16, u16) {
-    let first = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("failed to select first local forwarding port");
-    let second = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("failed to select second local forwarding port");
-    (
-        first.local_addr().unwrap().port(),
-        second.local_addr().unwrap().port(),
-    )
 }
 
 async fn connect_local(child: &mut Child, port: u16) -> TcpStream {
@@ -665,23 +759,6 @@ async fn connect_local(child: &mut Child, port: u16) -> TcpStream {
     .await
     .expect("timed out connecting to local SSH forward")
     .expect("failed to connect to local SSH forward")
-}
-
-async fn wait_for_local_forward(child: &mut Child, port: u16) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().expect("failed to inspect local SSH") {
-            panic!("direct local-forward SSH exited before readiness: {status}");
-        }
-        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
-            return stream;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for local SSH forward"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn wait_for_http_gateway(child: &mut Child, port: u16, request: &str) -> Vec<u8> {

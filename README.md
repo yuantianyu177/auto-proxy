@@ -1,133 +1,117 @@
 # ap
 
-`ap` shares a local HTTP, SOCKS5, or mixed proxy with an SSH-reachable remote host. It runs only on the local macOS or Linux machine and uses the system OpenSSH client to create reverse port forwards.
-
-The remote host only needs a reachable `sshd` that allows remote TCP forwarding. It does not need `ap`, root access, Internet access, public DNS, or any configuration changes.
+`ap` shares your local macOS or Linux machine's network with an SSH-reachable remote host. If the local machine already has unrestricted Internet access, no separate proxy software is needed. You can also share an existing HTTP or SOCKS5 proxy.
 
 ```text
-remote application
-  -> remote 127.0.0.1:<port>
-  -> SSH reverse forward
-  -> local ap authentication gateway
-  -> local proxy
+remote application -> remote loopback proxy -> SSH reverse forward
+                   -> local ap gateway -> destination or existing local proxy
 ```
 
-## Usage
+Only the local machine runs `ap`. The remote host needs `sshd` with remote TCP forwarding enabled; it needs no ap installation, root access, public DNS, or Internet access.
 
-### Install
+## Install
 
-Build and install from the repository:
+Building from source requires Rust 1.88 or later and the system OpenSSH client. If you use mise, follow the [development setup](#development) first.
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 ap -v
 ```
 
-Rust 1.88 or later and the system OpenSSH client are required.
+Prebuilt Linux and macOS archives are available from GitHub Releases. Verify downloads against `SHA256SUMS`. macOS binaries have ad-hoc signatures and are not Developer ID signed or notarized; Gatekeeper may require manual approval.
 
-Prebuilt Linux and macOS archives are available from GitHub Releases. The macOS binaries are not signed with an Apple Developer ID or notarized, so Gatekeeper may block them or require manual approval. Verify downloaded files against the published `SHA256SUMS`.
+## Configure
 
-### Configure
-
-`ap` reads one manually maintained TOML configuration file:
-
-```text
-${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml
-```
-
-Create it from the included example:
-
-```bash
-mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ap"
-cp config.example.toml "${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml"
-chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml"
-```
-
-A minimal configuration using an SSH key is:
+Create `${XDG_CONFIG_HOME:-$HOME/.config}/ap/config.toml`:
 
 ```toml
 version = 2
 
-[connections.my-server.ssh]
+[my-server]
 host = "server.example.com"
 port = 22
 user = "alice"
 identity_file = "/absolute/path/to/id_ed25519"
 
-[[connections.my-server.proxies]]
 protocol = "mixed"
-local = "127.0.0.1:7890"
 remote_port = 17890
 ```
 
-All supported configuration fields are:
+- Omit `local` for direct forwarding. Destinations and DNS use the local machine's network.
+- Set `local = "127.0.0.1:7890"` to use an existing proxy. Only `127.0.0.1` and `::1` with nonzero ports are accepted.
+- `protocol` is `http`, `socks5`, or `mixed`. Mixed accepts both protocols on one port. HTTPS uses HTTP CONNECT. An existing upstream proxy must support the selected protocol.
+- Each connection uses one table, such as `[my-server]` or `[server2]`, containing both SSH and proxy fields. Each `remote_port` must be between `1024` and `65535`.
+- For multiple mappings, replace the connection's `protocol`, `local`, and `remote_port` with an inline array: `proxies = [{ protocol = "http", remote_port = 17890 }, { protocol = "socks5", remote_port = 17891 }]`. Ports must be unique within a connection.
+- Existing `version = 2` files using `[connections.NAME.ssh]` and `[[connections.NAME.proxies]]` remain supported. Use one layout per file.
+- Omit `identity_file` to enter an SSH password from `/dev/tty` on each explicit start or restart. Passwords are never stored.
+- Optional `connect_timeout_seconds` is `1`–`300`, default `15`. SSH fields are explicit destinations; `~/.ssh/config` aliases and options are not used.
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `version` | Yes | Configuration format version. It must be `2`. |
-| `connections.<name>` | Yes | A connection table. The name is user-defined, must start with an ASCII letter or digit, may contain `.`, `_`, or `-`, and is limited to 64 bytes. |
-| `connections.<name>.ssh.host` | Yes | Direct SSH DNS name or unbracketed IP address. SSH config aliases are not supported. |
-| `connections.<name>.ssh.port` | Yes | SSH port from `1` to `65535`. |
-| `connections.<name>.ssh.user` | Yes | SSH login user. It may contain ASCII letters, digits, `.`, `_`, or `-`, and is limited to 64 bytes. |
-| `connections.<name>.ssh.identity_file` | No | Absolute private-key path. When omitted, `ap` prompts for an SSH password without storing it. |
-| `connections.<name>.ssh.connect_timeout_seconds` | No | SSH connection timeout from `1` to `300` seconds. The default is `15`. |
-| `connections.<name>.proxies` | Yes | One or more proxy mappings, each declared with `[[connections.<name>.proxies]]`. |
-| `connections.<name>.proxies[].protocol` | Yes | Local proxy protocol: `http`, `socks5`, or `mixed`. |
-| `connections.<name>.proxies[].local` | Yes | Local proxy endpoint. It must use `127.0.0.1` or `::1` and a nonzero port. |
-| `connections.<name>.proxies[].remote_port` | Yes | Remote loopback port from `1024` to `65535`; it must be unique within the connection. |
+Unknown fields are rejected. Paths must be absolute; `~` and environment variables are not expanded. Configuration and identity files must be owned by the current user. Configuration must not be writable by others; identity files must not be accessible by others. See [config.example.toml](config.example.toml) for both authentication modes.
 
-Unknown fields are rejected. TOML paths must be absolute; `~` and environment variables are not expanded. The configuration and identity files must be regular files owned by the current user. The configuration must not be writable by group or other users, and an identity file must not be accessible by them.
-
-See [config.example.toml](config.example.toml) for key and password examples.
-
-### Diagnose
-
-Check the local proxy, host key, SSH authentication, reverse-forwarding policy, and remote port availability:
+## Use
 
 ```bash
-ap my-server -d
+ap my-server       # Start in the background, or show the active connection
+ap my-server -f    # Run in the foreground; Ctrl-C closes it
+ap my-server -d    # Optional connection diagnostics
+ap my-server -r    # Restart with the latest configuration and fresh credentials
+ap my-server -c    # Close
+ap -r              # Restart all active connections
+ap -c              # Close all active connections
+ap -l              # List active connections
+ap -h              # Help
 ```
 
-Diagnostics do not test the remote host's Internet or DNS access and do not modify the remote host.
+On the first start, `ap` prompts you to verify and accept the SSH host-key fingerprint in the current terminal before starting the connection. This also applies to foreground starts and restarts; running `ap -d` first is optional. Known hosts do not prompt again. Changed host keys are rejected and must be verified manually. An unknown key in a noninteractive session fails without being accepted.
 
-### Connect
-
-Start `my-server` in the background:
+After connecting, copy and execute the generated block in the remote application's shell. Status and instruction lines start with shell comments, so a single proxy block can be copied in full:
 
 ```bash
-ap my-server
-```
+# Connected: my-server
+# Copy and execute the following exports in the remote application's shell.
 
-Run it in the foreground instead:
-
-```bash
-ap my-server -f
-```
-
-After the tunnel is ready, `ap` prints proxy environment variables similar to:
-
-```bash
+# Proxy (mixed on 127.0.0.1:17890):
 export http_proxy='http://ap:<generated-secret>@127.0.0.1:17890'
 export https_proxy='http://ap:<generated-secret>@127.0.0.1:17890'
 export all_proxy='socks5h://ap:<generated-secret>@127.0.0.1:17890'
 ```
 
-Copy the actual output to the remote user's shell. `ap` never changes the remote environment or files itself.
+Remote applications must use these proxy settings. `ap` does not change the remote environment, files, or system routing. Keep the local process running while using the tunnel.
 
-Running `ap my-server` again while `my-server` is active only prints its current status and environment variables. It does not reload the configuration or rotate credentials.
+Active connections keep their configuration snapshot and credentials. Edits take effect on the next explicit start or restart. Key connections reconnect automatically after network loss with the same snapshot and credentials. Password connections end on disconnection; start them again to enter the password again.
 
-### Manage connections
+Diagnostics check configured upstream proxies, host keys, SSH authentication, forwarding policy, and remote port availability. They do not probe Internet reachability. Host keys live in `${XDG_STATE_HOME:-$HOME/.local/state}/ap/known_hosts`; runtime sockets use `XDG_RUNTIME_DIR` or a private temporary directory.
+
+## Development
+
+[mise](https://mise.jdx.dev/lang/rust.html) reads the Rust version, Clippy and rustfmt from [rust-toolchain.toml](rust-toolchain.toml). From the repository root, review [mise.toml](mise.toml) and set up the project once.
 
 ```bash
-ap my-server -r   # Restart my-server with the latest configuration
-ap -r       # Restart all active connections
-ap my-server -c   # Close my-server
-ap -c       # Close all active connections
-ap -l       # List active connections
-ap -h       # Show help
-ap -v       # Show the version
+mise trust ./mise.toml
+mise install
+mise run check       # Check formatting, run Clippy and run the default tests
 ```
 
-Configuration edits affect only later starts or explicit restarts. Every explicit start or restart creates new proxy credentials, so previously printed environment variables become invalid.
+Use `mise tasks` to list all tasks. You can also run Cargo directly in a mise-activated shell or with `mise exec -- cargo <command>`.
 
-Key-authenticated connections reconnect automatically after network loss while keeping the same configuration snapshot and proxy credentials. Password-authenticated connections do not retain the SSH password; after a disconnect, run `ap my-server` again and enter the password again.
+```bash
+mise run build       # Build target/debug/ap
+mise run ap -- -h    # Pass arguments to the debug binary
+mise run fmt         # Format Rust sources in place
+mise run test        # Run the default tests
+mise run msrv        # Check compatibility with the minimum supported Rust version
+mise run release     # Build target/release/ap
+```
+
+After changing the toolchain or task tool versions, run `mise lock` and include the updated `mise.lock` in the same change.
+
+| Code | Responsibility |
+| --- | --- |
+| `main.rs`, `cli.rs`, `presentation.rs` | Commands and terminal output |
+| `model.rs`, `config.rs` | Validated configuration snapshots and paths |
+| `gateway/` | Authentication, HTTP forwarding and SOCKS5 |
+| `ssh/`, `askpass.rs` | OpenSSH arguments, process lifetime and password handoff |
+| `supervisor/` | Connection lifetime, reconnection and private IPC |
+| `tests/` | Protocol, CLI and opt-in SSH integration tests |
+
+CI also checks Rust 1.88, Linux/macOS, scripts, and isolated sshd integration. SSH integration tests require explicit fixture variables; see their test files and [the CI workflow](.github/workflows/ci.yml). Release procedures are in [RELEASING.md](RELEASING.md).

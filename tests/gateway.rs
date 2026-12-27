@@ -1,6 +1,9 @@
 use std::{net::SocketAddr, time::Duration};
 
-use auto_proxy::gateway::{GatewayCredential, GatewayProtocol, start_gateway};
+use auto_proxy::{
+    gateway::{GatewayCredential, start_gateway},
+    model::ProxyProtocol,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -73,8 +76,7 @@ async fn http_requires_basic_and_strips_gateway_headers() {
     let (upstream, observed) = mock_http_response().await;
     let cancel = CancellationToken::new();
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         upstream,
         GatewayCredential::new("ap", "correct horse"),
         cancel,
@@ -107,9 +109,6 @@ async fn http_requires_basic_and_strips_gateway_headers() {
     assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
     assert!(!request.to_ascii_lowercase().contains("proxy-connection"));
     assert!(!request.to_ascii_lowercase().contains("x-private"));
-    let snapshot = gateway.stats.snapshot();
-    assert_eq!(snapshot.bytes_to_upstream, 4);
-    assert_eq!(snapshot.bytes_to_client, 2);
     gateway.shutdown().await;
 }
 
@@ -117,8 +116,7 @@ async fn http_requires_basic_and_strips_gateway_headers() {
 async fn http_rejects_missing_or_wrong_credentials_without_contacting_upstream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         listener.local_addr().unwrap(),
         GatewayCredential::new("ap", "secret"),
         CancellationToken::new(),
@@ -143,7 +141,6 @@ async fn http_rejects_missing_or_wrong_credentials_without_contacting_upstream()
             .await
             .is_err()
     );
-    assert_eq!(gateway.stats.snapshot().authentication_failures, 1);
     gateway.shutdown().await;
 }
 
@@ -171,8 +168,7 @@ async fn http_keep_alive_reauthenticates_every_request() {
             .ok();
     });
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         upstream,
         GatewayCredential::new("ap", "correct horse"),
         CancellationToken::new(),
@@ -202,7 +198,6 @@ async fn http_keep_alive_reauthenticates_every_request() {
         .unwrap();
     let (second_headers, _) = read_http_response(&mut client).await;
     assert!(second_headers.starts_with(b"HTTP/1.1 407"));
-    assert_eq!(gateway.stats.snapshot().authentication_failures, 1);
     let first_request = String::from_utf8(request_rx.await.unwrap()).unwrap();
     assert!(first_request.starts_with("GET http://one.invalid/"));
     assert!(!second_rx.await.unwrap(), "second request reached upstream");
@@ -213,8 +208,7 @@ async fn http_keep_alive_reauthenticates_every_request() {
 async fn http_rejects_origin_form_before_contacting_upstream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         listener.local_addr().unwrap(),
         GatewayCredential::new("ap", "correct horse"),
         CancellationToken::new(),
@@ -263,8 +257,7 @@ async fn http_connect_establishes_a_bidirectional_tunnel() {
     });
 
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         upstream,
         GatewayCredential::new("ap", "correct horse"),
         CancellationToken::new(),
@@ -295,7 +288,6 @@ async fn http_connect_establishes_a_bidirectional_tunnel() {
     let headers = String::from_utf8(headers_rx.await.unwrap()).unwrap();
     assert!(headers.starts_with("CONNECT target.invalid:443 HTTP/1.1"));
     assert!(!headers.to_ascii_lowercase().contains("proxy-authorization"));
-    assert_eq!(gateway.stats.snapshot().active_connections, 1);
     gateway.shutdown().await;
     let mut after_shutdown = [0_u8; 1];
     let closed = timeout(Duration::from_secs(2), client.read(&mut after_shutdown))
@@ -355,10 +347,9 @@ async fn spawn_mock_socks() -> (SocketAddr, oneshot::Receiver<Vec<u8>>) {
     (address, rx)
 }
 
-async fn socks_domain_round_trip(protocol: GatewayProtocol) {
+async fn socks_domain_round_trip(protocol: ProxyProtocol) {
     let (upstream, observed) = spawn_mock_socks().await;
     let gateway = start_gateway(
-        "socks",
         protocol,
         upstream,
         GatewayCredential::new("ap", "secret"),
@@ -403,12 +394,12 @@ async fn socks_domain_round_trip(protocol: GatewayProtocol) {
 
 #[tokio::test]
 async fn socks5_authenticates_and_preserves_domain_for_local_resolution() {
-    socks_domain_round_trip(GatewayProtocol::Socks5).await;
+    socks_domain_round_trip(ProxyProtocol::Socks5).await;
 }
 
 #[tokio::test]
 async fn mixed_recognizes_socks5_from_the_first_byte() {
-    socks_domain_round_trip(GatewayProtocol::Mixed).await;
+    socks_domain_round_trip(ProxyProtocol::Mixed).await;
 }
 
 #[tokio::test]
@@ -423,8 +414,7 @@ async fn socks5_preserves_ipv4_and_ipv6_targets() {
     for request in targets {
         let (upstream, observed) = spawn_mock_socks().await;
         let gateway = start_gateway(
-            "socks-address",
-            GatewayProtocol::Socks5,
+            ProxyProtocol::Socks5,
             upstream,
             GatewayCredential::new("ap", "secret"),
             CancellationToken::new(),
@@ -459,8 +449,7 @@ async fn socks5_preserves_ipv4_and_ipv6_targets() {
 async fn socks5_rejects_bad_password_and_unsupported_command() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = start_gateway(
-        "socks",
-        GatewayProtocol::Socks5,
+        ProxyProtocol::Socks5,
         listener.local_addr().unwrap(),
         GatewayCredential::new("ap", "secret"),
         CancellationToken::new(),
@@ -478,7 +467,6 @@ async fn socks5_rejects_bad_password_and_unsupported_command() {
         .unwrap();
     client.read_exact(&mut response).await.unwrap();
     assert_eq!(response, [1, 1]);
-    assert_eq!(gateway.stats.snapshot().authentication_failures, 1);
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
             .await
@@ -546,8 +534,7 @@ async fn socks5_turns_malformed_upstream_replies_into_general_failure() {
     });
 
     let gateway = start_gateway(
-        "socks",
-        GatewayProtocol::Socks5,
+        ProxyProtocol::Socks5,
         upstream_addr,
         GatewayCredential::new("ap", "secret"),
         CancellationToken::new(),
@@ -572,7 +559,6 @@ async fn socks5_turns_malformed_upstream_replies_into_general_failure() {
     let mut failure = [0_u8; 10];
     client.read_exact(&mut failure).await.unwrap();
     assert_eq!(failure, [5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(gateway.stats.snapshot().upstream_errors, 1);
     gateway.shutdown().await;
 }
 
@@ -600,8 +586,7 @@ async fn http_handles_at_least_32_concurrent_connections() {
         }
     });
     let gateway = start_gateway(
-        "web",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         upstream,
         GatewayCredential::new("ap", "correct horse"),
         CancellationToken::new(),
@@ -634,11 +619,6 @@ async fn http_handles_at_least_32_concurrent_connections() {
         client.await.unwrap();
     }
     upstream_task.await.unwrap();
-    assert_eq!(
-        gateway.stats.snapshot().total_connections,
-        CONNECTIONS as u64
-    );
-    assert_eq!(gateway.stats.snapshot().upstream_errors, 0);
     gateway.shutdown().await;
 }
 
@@ -667,8 +647,7 @@ async fn socks5_preserves_large_streams_and_half_close() {
     });
 
     let gateway = start_gateway(
-        "socks",
-        GatewayProtocol::Socks5,
+        ProxyProtocol::Socks5,
         upstream,
         GatewayCredential::new("ap", "secret"),
         CancellationToken::new(),
@@ -727,8 +706,7 @@ async fn http_shutdown_aborts_an_unregistered_hung_upstream_driver() {
     });
 
     let gateway = start_gateway(
-        "hung-http",
-        GatewayProtocol::Http,
+        ProxyProtocol::Http,
         upstream,
         GatewayCredential::new("ap", "correct horse"),
         CancellationToken::new(),
