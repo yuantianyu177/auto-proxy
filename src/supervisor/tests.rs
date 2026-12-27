@@ -177,6 +177,58 @@ async fn close_request_cancels_the_supervisor() {
 }
 
 #[tokio::test]
+async fn close_waits_through_a_dropped_probe_without_closing_the_replacement() {
+    let temp = short_temp();
+    let paths = paths(&temp);
+    paths.ensure_runtime().unwrap();
+    let mut binding = bind_supervisor(&paths, "dev").unwrap();
+    let listener = binding.take_listener();
+    let original = shared("original").describe().await;
+    let replacement = shared("replacement").describe().await;
+    let instance_id = original.instance_id;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_json_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+        assert!(matches!(
+            request,
+            SupervisorRequest::Close { expected_instance_id, .. } if expected_instance_id == instance_id
+        ));
+        let reply = SupervisorReply::Closing {
+            name: "dev".into(),
+            instance_id,
+        };
+        write_json_frame(&mut stream, &reply).await.unwrap();
+        drop(stream);
+
+        // Shutdown can cancel a probe with unread data (reset) or after reading
+        // the request but before replying (EOF).
+        let (probe, _) = listener.accept().await.unwrap();
+        probe.readable().await.unwrap();
+        drop(probe);
+        let (mut probe, _) = listener.accept().await.unwrap();
+        let request = read_json_frame(&mut probe, REQUEST_LIMIT).await.unwrap();
+        assert!(matches!(request, SupervisorRequest::Describe { .. }));
+        drop(probe);
+
+        let (mut probe, _) = listener.accept().await.unwrap();
+        let request = read_json_frame(&mut probe, REQUEST_LIMIT).await.unwrap();
+        assert!(matches!(request, SupervisorRequest::Describe { .. }));
+        let reply = SupervisorReply::Description {
+            description: replacement,
+        };
+        write_json_frame(&mut probe, &reply).await.unwrap();
+    });
+
+    timeout(Duration::from_secs(2), async {
+        assert!(close_instance(&original, &paths).await.unwrap());
+        server.await.unwrap();
+    })
+    .await
+    .expect("close did not recognize the replacement supervisor");
+}
+
+#[tokio::test]
 async fn binding_reclaims_only_an_owned_stale_socket() {
     let temp = short_temp();
     let paths = paths(&temp);

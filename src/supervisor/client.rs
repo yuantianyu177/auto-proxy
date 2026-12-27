@@ -140,22 +140,26 @@ pub async fn wait_until_inactive(
     let socket = supervisor_socket_path(paths, name);
     timeout(CLOSE_TIMEOUT, async {
         loop {
+            // The listener stops accepting requests before the supervisor
+            // releases its socket. Shutdown can interrupt a Describe that
+            // raced with cancellation. Only retry these probes, never Close.
             match describe_one(name, paths).await {
-                Ok(Some(current)) if current.instance_id == instance_id => {
-                    sleep(Duration::from_millis(50)).await;
-                }
-                Ok(Some(_)) => break Ok::<(), ApError>(()),
-                Ok(None) if socket.exists() => {
-                    // The IPC listener can disappear just before the binding
-                    // removes its socket and releases the connection lease.
-                    sleep(Duration::from_millis(50)).await;
-                }
-                Ok(None) => break Ok::<(), ApError>(()),
-                Err(error) if error.code() == "AP_SUPERVISOR_IPC_TIMEOUT" && socket.exists() => {
-                    sleep(Duration::from_millis(50)).await;
-                }
+                Ok(Some(current)) if current.instance_id != instance_id => break Ok(()),
+                Ok(None) if !socket.try_exists()? => break Ok(()),
+                Ok(_) => {}
+                Err(ApError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::NotConnected
+                            | ErrorKind::UnexpectedEof
+                    ) => {}
+                Err(error) if error.code() == "AP_SUPERVISOR_IPC_TIMEOUT" => {}
                 Err(error) => break Err(error),
             }
+            sleep(Duration::from_millis(50)).await;
         }
     })
     .await

@@ -387,6 +387,10 @@ pub(super) async fn read_json_frame<R: AsyncReadExt + Unpin, T: DeserializeOwned
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut bytes)
         .await?;
+    // Distinguish a disconnected peer from a truncated or malformed frame.
+    if bytes.is_empty() {
+        return Err(ApError::Io(ErrorKind::UnexpectedEof.into()));
+    }
     if bytes.pop() != Some(b'\n') {
         return Err(ApError::coded(
             "AP_SUPERVISOR_PROTOCOL",
