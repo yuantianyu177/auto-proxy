@@ -35,7 +35,7 @@ gh workflow run release.yml --ref "$(git branch --show-current)" -f version=
 
 If GitHub cannot allocate an Apple Silicon runner, append `-f macos_intel=true` to the manual CI or Release command. The [Intel macOS 26 runner](https://github.com/actions/runner-images#available-images) runs the macOS checks and builds both macOS architectures. The fallback has a separate queue and leaves automatic runs unchanged.
 
-Open the run summary to download the verified bundle and review its checksums. The bundle is retained for 30 days. The publication job is skipped for manual runs.
+Open the run summary to download the verified bundle and review its checksums. The bundle is retained for 30 days. Both Linux archives are checked on native runners by launching the packaged CLI and verifying version, help, list and close operations. Publication depends on both checks passing. Manual runs skip publication.
 
 Before a stable release, test the packaged binaries on real target systems. Cover foreground/background operation, direct and upstream proxy forwarding, interactive password authentication, host-key changes, denied forwarding, port conflicts, reconnection, and cleanup. Confirm credentials stay out of logs, status and process arguments. Acceptance records must not contain secrets or private connection details.
 
